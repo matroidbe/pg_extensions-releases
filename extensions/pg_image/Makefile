@@ -32,11 +32,16 @@ PG_GROUP ?= postgres
 # ONNX Runtime version (must be >= 1.23 for ort 2.0.0-rc.11)
 ORT_VERSION ?= 1.23.0
 
-# Architecture
-ARCH ?= $(shell uname -m | sed 's/aarch64/aarch64/;s/x86_64/x64/')
+# Architecture (NuGet runtime identifier)
+ARCH ?= $(shell uname -m | sed 's/aarch64/arm64/;s/x86_64/x64/')
 ORT_PLATFORM ?= linux-$(ARCH)
-ORT_TARBALL := onnxruntime-$(ORT_PLATFORM)-$(ORT_VERSION).tgz
-ORT_URL := https://github.com/microsoft/onnxruntime/releases/download/v$(ORT_VERSION)/$(ORT_TARBALL)
+# Microsoft's NuGet package, not the GitHub release: github.com/microsoft/onnxruntime
+# answers 404 (2026-11-22). Its runtimes/linux-x64/native/libonnxruntime.so is
+# byte-identical to the 1.23.0 release tarball's lib/libonnxruntime.so.1.23.0.
+# The sha256 pins the 1.23.0 package; change both together.
+ORT_NUPKG := microsoft.ml.onnxruntime.$(ORT_VERSION).nupkg
+ORT_URL := https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$(ORT_VERSION)/$(ORT_NUPKG)
+ORT_SHA256 ?= cadbf21358de4b6002eddce08329465071271d52bb1483779f6f09670af281fc
 
 # Model directory: $(SHAREDIR)/pg_image (same pattern as pg_ml)
 MODEL_DIR ?= $(SHAREDIR)/pg_image
@@ -97,14 +102,15 @@ setup-onnx-runtime:
 	else \
 		echo "==> Downloading ONNX Runtime $(ORT_VERSION) for $(ORT_PLATFORM)..."; \
 		cd /tmp && \
-		wget -q --show-progress -O $(ORT_TARBALL) $(ORT_URL) && \
-		tar xzf $(ORT_TARBALL) && \
+		wget -q --show-progress -O $(ORT_NUPKG) $(ORT_URL) && \
+		echo "$(ORT_SHA256)  $(ORT_NUPKG)" | sha256sum -c - && \
+		unzip -q -o $(ORT_NUPKG) 'runtimes/$(ORT_PLATFORM)/native/libonnxruntime.so' -d /tmp/onnxruntime-$(ORT_VERSION) && \
 		echo "==> Installing to /usr/local/lib..." && \
-		sudo cp onnxruntime-$(ORT_PLATFORM)-$(ORT_VERSION)/lib/libonnxruntime.so.$(ORT_VERSION) /usr/local/lib/ && \
+		sudo cp /tmp/onnxruntime-$(ORT_VERSION)/runtimes/$(ORT_PLATFORM)/native/libonnxruntime.so /usr/local/lib/libonnxruntime.so.$(ORT_VERSION) && \
 		sudo ln -sf /usr/local/lib/libonnxruntime.so.$(ORT_VERSION) /usr/local/lib/libonnxruntime.so.1 && \
 		sudo ln -sf /usr/local/lib/libonnxruntime.so.1 /usr/local/lib/libonnxruntime.so && \
 		sudo ldconfig && \
-		rm -rf /tmp/$(ORT_TARBALL) /tmp/onnxruntime-$(ORT_PLATFORM)-$(ORT_VERSION) && \
+		rm -rf /tmp/$(ORT_NUPKG) /tmp/onnxruntime-$(ORT_VERSION) && \
 		echo "==> ONNX Runtime $(ORT_VERSION) installed."; \
 	fi
 

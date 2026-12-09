@@ -1,0 +1,6 @@
+-- eidos_oauth 0.4.0 -> 0.4.1
+-- Rust only: oauth_validate_token, oauth_get_claim, oauth_inject_claims and the
+-- OAUTHBEARER validator fetch the key set from eidos_oauth.jwks_url when this
+-- backend's cache is empty, stale or lacks the token's kid (at most once per
+-- 10 s), instead of reading only a cache nothing filled in a pooled backend.
+-- No catalog change.

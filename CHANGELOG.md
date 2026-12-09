@@ -6,6 +6,27 @@ snapshot of the whole repo; each extension also carries its own version in its
 
 ## Unreleased
 
+## v0.7.7 — 2026-12-09
+
+Extension versions: eidos_oauth 0.4.1. Its upgrade script is empty (Rust only);
+the 0.4.0 → 0.4.1 upgrade matches a fresh install.
+
+### Fixed
+- **eidos_oauth 0.4.1**: verifying an identity provider's RS256/ES256 token in
+  SQL (`oauth_validate_token`, which eidos's `_eidos.jwt_verify` calls) now
+  fetches the key set from `eidos_oauth.jwks_url` when the backend's cache is
+  empty, older than `eidos_oauth.jwks_cache_seconds` or lacks the token's
+  `kid`. It used to read only the cache, which nothing filled in a pooled
+  backend, so every external token failed with "No key with kid=… in JWKS
+  cache". An unknown `kid` costs at most one fetch per 10 s per backend; a
+  failed fetch keeps using a key already cached; a successful one replaces the
+  set, so a key the provider dropped stops verifying. The OAUTHBEARER
+  validator uses the same path. No catalog change.
+- **pg_image**: `make setup-onnx` downloads ONNX Runtime 1.23.0 from
+  Microsoft's NuGet package, checked against a pinned sha256. The GitHub release
+  URL answers 404. The library is byte-identical. On aarch64 it now picks
+  `linux-arm64`, the package's name for it.
+
 ## v0.7.6 — 2026-11-22
 
 Extension versions: eidos_oauth 0.4.0. Its upgrade script adds three functions.

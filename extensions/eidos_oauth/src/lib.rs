@@ -108,16 +108,34 @@ pub(crate) fn guc_str(guc: &pgrx::GucSetting<Option<CString>>) -> Option<String>
         .map(|s| s.to_string())
 }
 
+/// Verify a token with the configured issuer and audience. With
+/// `eidos_oauth.jwks_url` set, the key comes from this backend's cache,
+/// filled from that URL when it is empty, older than
+/// `eidos_oauth.jwks_cache_seconds` or lacks the token's `kid`: a pooled
+/// backend (`eidos serve`) has nothing else to fill it. Without a URL, only
+/// keys loaded into the cache are used.
+pub(crate) fn verify_token(token: &str) -> Result<jwt::DecodedToken, String> {
+    let issuer = guc_str(&ISSUER);
+    let audience = guc_str(&AUDIENCE);
+    match guc_str(&JWKS_URL) {
+        Some(url) => {
+            let cache_secs = JWKS_CACHE_SECS.get().max(0) as u64;
+            let timeout_ms = JWKS_TIMEOUT_MS.get().max(0) as u64;
+            jwt::decode_and_verify_with(token, issuer.as_deref(), audience.as_deref(), |kid| {
+                jwks::resolve_key_with_fetch(kid, &url, cache_secs, timeout_ms)
+            })
+        }
+        None => jwt::decode_and_verify(token, issuer.as_deref(), audience.as_deref()),
+    }
+}
+
 // ── SQL Helper Functions ────────────────────────────────────────────
 
 /// Validate a JWT token and return its claims as JSONB.
 /// Useful for testing token validation without the OAuth auth flow.
 #[pg_extern]
 fn oauth_validate_token(token: &str) -> pgrx::JsonB {
-    let issuer = guc_str(&ISSUER);
-    let audience = guc_str(&AUDIENCE);
-
-    match jwt::decode_and_verify(token, issuer.as_deref(), audience.as_deref()) {
+    match verify_token(token) {
         Ok(decoded) => pgrx::JsonB(serde_json::Value::Object(decoded.claims)),
         Err(e) => pgrx::error!("Token validation failed: {}", e),
     }
@@ -126,10 +144,7 @@ fn oauth_validate_token(token: &str) -> pgrx::JsonB {
 /// Get a specific claim from a JWT token.
 #[pg_extern]
 fn oauth_get_claim(token: &str, claim: &str) -> Option<String> {
-    let issuer = guc_str(&ISSUER);
-    let audience = guc_str(&AUDIENCE);
-
-    match jwt::decode_and_verify(token, issuer.as_deref(), audience.as_deref()) {
+    match verify_token(token) {
         Ok(decoded) => decoded.claims.get(claim).map(|v| match v {
             serde_json::Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -143,10 +158,7 @@ fn oauth_get_claim(token: &str, claim: &str) -> Option<String> {
 /// or for testing GUC injection.
 #[pg_extern]
 fn oauth_inject_claims(token: &str) -> bool {
-    let issuer = guc_str(&ISSUER);
-    let audience = guc_str(&AUDIENCE);
-
-    match jwt::decode_and_verify(token, issuer.as_deref(), audience.as_deref()) {
+    match verify_token(token) {
         Ok(decoded) => {
             unsafe { claims::inject_claims_as_gucs(&decoded.claims) };
             true

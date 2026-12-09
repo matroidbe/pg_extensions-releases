@@ -9,7 +9,7 @@ pub struct DecodedToken {
 ///
 /// Steps:
 /// 1. Parse header to get `kid` and algorithm
-/// 2. Resolve public key from JWKS cache
+/// 2. Resolve public key (`resolve`: the JWKS cache, or the cache filled from the URL)
 /// 3. Build validation with issuer/audience
 /// 4. Decode + verify signature
 pub fn decode_and_verify(
@@ -17,6 +17,20 @@ pub fn decode_and_verify(
     issuer: Option<&str>,
     audience: Option<&str>,
 ) -> Result<DecodedToken, String> {
+    decode_and_verify_with(token, issuer, audience, crate::jwks::resolve_key)
+}
+
+/// [`decode_and_verify`] with the key for the token's `kid` found by
+/// `resolve` (the cache alone, or the cache filled from the JWKS URL).
+pub fn decode_and_verify_with<R>(
+    token: &str,
+    issuer: Option<&str>,
+    audience: Option<&str>,
+    resolve: R,
+) -> Result<DecodedToken, String>
+where
+    R: FnOnce(&str) -> Result<jsonwebtoken::DecodingKey, String>,
+{
     use jsonwebtoken::{decode, decode_header, Validation};
 
     // 1. Parse header (no signature check yet)
@@ -27,8 +41,8 @@ pub fn decode_and_verify(
         .as_deref()
         .ok_or("JWT header missing 'kid' field")?;
 
-    // 2. Get decoding key from JWKS cache
-    let key = crate::jwks::resolve_key(kid)?;
+    // 2. Get decoding key
+    let key = resolve(kid)?;
 
     // 3. Build validation
     let mut validation = Validation::new(header.alg);
@@ -79,10 +93,15 @@ mod tests {
 
     /// Helper: load the test public key into the JWKS cache
     fn setup_cache() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::jwks::tests::exclusive_cache();
+        crate::jwks::update_cache_from_json(&test_jwks_json()).unwrap();
+        guard
+    }
+
+    /// The test public key as a JWKS document.
+    fn test_jwks_json() -> String {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         use simple_asn1::{from_der, ASN1Block};
-
-        let guard = crate::jwks::tests::exclusive_cache();
 
         // Parse RSA public key PEM to extract n and e components
         let pem_str = std::str::from_utf8(TEST_PUBLIC_KEY).unwrap();
@@ -140,8 +159,7 @@ mod tests {
             }]
         });
 
-        crate::jwks::update_cache_from_json(&jwks_json.to_string()).unwrap();
-        guard
+        jwks_json.to_string()
     }
 
     fn now_secs() -> u64 {
@@ -308,5 +326,18 @@ mod tests {
 
         let result = decode_and_verify(&token, None, None);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_verify_fetches_the_key_set_when_the_cache_is_empty() {
+        // What a pooled backend sees: nothing has filled its cache yet.
+        let _cache = crate::jwks::tests::exclusive_cache();
+        let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(&test_jwks_json()).unwrap();
+        let token = make_token(json!({ "sub": "alice", "exp": now_secs() + 3600 }));
+        assert!(decode_and_verify(&token, None, None).is_err());
+        let result = decode_and_verify_with(&token, None, None, |kid| {
+            crate::jwks::resolve_key_or_fetch(kid, std::time::Duration::from_secs(300), || Ok(jwks))
+        });
+        assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
     }
 }

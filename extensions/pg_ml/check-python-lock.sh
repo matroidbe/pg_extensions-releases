@@ -26,6 +26,15 @@ else
     UV=(uvx --quiet --from "uv==$UV_VERSION" uv)
 fi
 
+# Refuse to judge the lock with any other uv: its export spells the same
+# markers differently, and the diff below would blame the lock for it.
+uv_ran=$("${UV[@]}" --version)
+if [[ "$uv_ran" != "uv $UV_VERSION" && "$uv_ran" != "uv $UV_VERSION "* ]]; then
+    echo "check-python-lock.sh needs uv $UV_VERSION, but ran: $uv_ran" >&2
+    exit 1
+fi
+echo "using $uv_ran"
+
 EXPORT=("${UV[@]}" export --frozen --no-dev --no-emit-project --format requirements-txt)
 
 if [[ "${1:-}" == "--fix" ]]; then

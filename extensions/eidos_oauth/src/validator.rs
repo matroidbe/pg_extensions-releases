@@ -69,74 +69,17 @@ pub unsafe extern "C-unwind" fn validate_cb(
         }
     };
 
-    // Read GUC config
-    let issuer = crate::guc_str(&crate::ISSUER);
-    let audience = crate::guc_str(&crate::AUDIENCE);
-    let jwks_url = crate::guc_str(&crate::JWKS_URL);
-
-    // Ensure JWKS is available — fetch if cache is empty
-    if let Some(ref url) = jwks_url {
-        if crate::jwks::key_count() == 0 {
-            let timeout_ms = crate::JWKS_TIMEOUT_MS.get() as u64;
-            match crate::jwks::fetch_jwks(url, timeout_ms) {
-                Ok(jwks) => crate::jwks::update_cache(jwks),
-                Err(e) => {
-                    pgrx::log!("eidos_oauth: JWKS fetch failed during validation: {}", e);
-                    (*result).authorized = false;
-                    (*result).authn_id = std::ptr::null_mut();
-                    return true;
-                }
-            }
+    // Decode and verify the JWT (the key fetched from the JWKS URL when this
+    // backend's cache is empty, stale or lacks the token's kid).
+    let decoded = match crate::verify_token(token_str) {
+        Ok(d) => d,
+        Err(e) => {
+            pgrx::log!("eidos_oauth: token validation failed: {}", e);
+            (*result).authorized = false;
+            (*result).authn_id = std::ptr::null_mut();
+            return true;
         }
-    }
-
-    // Decode and verify the JWT
-    let decoded =
-        match crate::jwt::decode_and_verify(token_str, issuer.as_deref(), audience.as_deref()) {
-            Ok(d) => d,
-            Err(e) => {
-                // If unknown kid, try refreshing JWKS and retrying
-                if e.contains("No key with kid=") {
-                    if let Some(ref url) = jwks_url {
-                        let timeout_ms = crate::JWKS_TIMEOUT_MS.get() as u64;
-                        if let Ok(jwks) = crate::jwks::fetch_jwks(url, timeout_ms) {
-                            crate::jwks::update_cache(jwks);
-                            match crate::jwt::decode_and_verify(
-                                token_str,
-                                issuer.as_deref(),
-                                audience.as_deref(),
-                            ) {
-                                Ok(d) => d,
-                                Err(e2) => {
-                                    pgrx::log!(
-                                        "eidos_oauth: validation failed after JWKS refresh: {}",
-                                        e2
-                                    );
-                                    (*result).authorized = false;
-                                    (*result).authn_id = std::ptr::null_mut();
-                                    return true;
-                                }
-                            }
-                        } else {
-                            pgrx::log!("eidos_oauth: token validation failed: {}", e);
-                            (*result).authorized = false;
-                            (*result).authn_id = std::ptr::null_mut();
-                            return true;
-                        }
-                    } else {
-                        pgrx::log!("eidos_oauth: token validation failed: {}", e);
-                        (*result).authorized = false;
-                        (*result).authn_id = std::ptr::null_mut();
-                        return true;
-                    }
-                } else {
-                    pgrx::log!("eidos_oauth: token validation failed: {}", e);
-                    (*result).authorized = false;
-                    (*result).authn_id = std::ptr::null_mut();
-                    return true;
-                }
-            }
-        };
+    };
 
     // Extract identity from configured claim (default: "sub")
     let role_claim_setting = crate::guc_str(&crate::ROLE_CLAIM);
