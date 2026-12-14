@@ -5,12 +5,15 @@
 
 use pgrx::prelude::*;
 
+use crate::cells;
+use crate::ident;
+
 /// Create a snapshot of the current overlay state.
 ///
 /// Returns the snapshot UUID.
 pub fn create_snapshot_impl(sheet_name: &str, label: Option<&str>) -> Result<String, String> {
-    let overlay_table = format!("pgsheet.\"_overlay_{}\"", sheet_name);
-    let snap_table = format!("pgsheet.\"_snap_{}\"", sheet_name);
+    let overlay_table = ident::overlay_table(sheet_name);
+    let snap_table = ident::snap_table(sheet_name);
 
     // Generate snapshot ID
     let snapshot_id = Spi::get_one::<pgrx::Uuid>("SELECT gen_random_uuid()")
@@ -45,14 +48,18 @@ pub fn create_snapshot_impl(sheet_name: &str, label: Option<&str>) -> Result<Str
         ],
     )
     .map_err(|e| e.to_string())?;
+    crate::simulation::freeze(sheet_name, snapshot_id)?;
 
     Ok(snapshot_id.to_string())
 }
 
 /// Restore a snapshot, replacing the current overlay state.
+///
+/// Snapshots hold formulas, not results: these are calculated from the data as
+/// it is now.
 pub fn restore_snapshot_impl(sheet_name: &str, snapshot_id: pgrx::Uuid) -> Result<bool, String> {
-    let overlay_table = format!("pgsheet.\"_overlay_{}\"", sheet_name);
-    let snap_table = format!("pgsheet.\"_snap_{}\"", sheet_name);
+    let overlay_table = ident::overlay_table(sheet_name);
+    let snap_table = ident::snap_table(sheet_name);
 
     // Verify snapshot exists
     let exists = Spi::get_one_with_args::<bool>(
@@ -80,6 +87,8 @@ pub fn restore_snapshot_impl(sheet_name: &str, snapshot_id: pgrx::Uuid) -> Resul
     )
     .map_err(|e| e.to_string())?;
 
+    cells::recalculate_cells(sheet_name)?;
+
     Ok(true)
 }
 
@@ -102,8 +111,8 @@ pub fn diff_snapshot_impl(
     >,
     String,
 > {
-    let overlay_table = format!("pgsheet.\"_overlay_{}\"", sheet_name);
-    let snap_table = format!("pgsheet.\"_snap_{}\"", sheet_name);
+    let overlay_table = ident::overlay_table(sheet_name);
+    let snap_table = ident::snap_table(sheet_name);
 
     let rows: Vec<(pgrx::Uuid, String, String, Option<String>, Option<String>)> =
         Spi::connect(|client| {

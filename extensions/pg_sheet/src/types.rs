@@ -45,6 +45,12 @@ pub struct ParsedFormula {
     pub cell_refs: Vec<CellRef>,
     /// Column references found (e.g., ["revenue", "confidence"])
     pub col_refs: Vec<String>,
+    /// Whole columns found
+    #[serde(skip)]
+    pub areas: Vec<crate::formulas::Area>,
+    /// Named values found (e.g., ["vat_rate"])
+    #[serde(default)]
+    pub names: Vec<String>,
     /// Functions used (e.g., ["SUM", "IF"])
     pub functions: Vec<String>,
     /// Translated SQL expression (if translatable)
@@ -97,8 +103,8 @@ pub struct SnapshotMeta {
     pub created_at: String,
 }
 
-/// Supported SQL column types for overlay columns.
-pub const VALID_COLUMN_TYPES: &[&str] = &[
+/// Supported SQL column types for overlay columns, without parameters.
+const COLUMN_TYPES: &[&str] = &[
     "text",
     "integer",
     "bigint",
@@ -114,11 +120,56 @@ pub const VALID_COLUMN_TYPES: &[&str] = &[
     "real",
 ];
 
-/// Validate a column type string.
-pub fn validate_column_type(ty: &str) -> bool {
-    let lower = ty.to_lowercase();
-    VALID_COLUMN_TYPES.contains(&lower.as_str())
-        || lower.starts_with("numeric(")
-        || lower.starts_with("varchar(")
-        || lower.starts_with("char(")
+/// Check a column type and return it in lower case.
+///
+/// The result goes into the merged view's SQL, so the whole string must match.
+pub fn parse_column_type(ty: &str) -> Option<String> {
+    let ty = ty.trim().to_lowercase();
+    // pg_prob's distribution: see design/pg_sheet/simulation.md
+    if ty == "dist" || ty == "pgprob.dist" {
+        return Some("pgprob.dist".to_string());
+    }
+    if COLUMN_TYPES.contains(&ty.as_str()) {
+        return Some(ty);
+    }
+    let (base, rest) = ty.split_once('(')?;
+    let params: Vec<&str> = rest.strip_suffix(')')?.split(',').map(str::trim).collect();
+    let max = match base.trim() {
+        "numeric" => 2,
+        "varchar" | "char" => 1,
+        _ => return None,
+    };
+    let valid = params.len() <= max
+        && params
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()));
+    valid.then(|| format!("{}({})", base.trim(), params.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_types() {
+        assert_eq!(parse_column_type("Numeric").as_deref(), Some("numeric"));
+        assert_eq!(
+            parse_column_type("numeric(10, 2)").as_deref(),
+            Some("numeric(10,2)")
+        );
+        assert_eq!(
+            parse_column_type("varchar(5)").as_deref(),
+            Some("varchar(5)")
+        );
+        for bad in [
+            "blob",
+            "numeric(",
+            "numeric()",
+            "varchar(1,2)",
+            "numeric(1)) , (select 1",
+            "varchar(1) evil(2)",
+        ] {
+            assert_eq!(parse_column_type(bad), None, "{bad}");
+        }
+    }
 }

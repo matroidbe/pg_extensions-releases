@@ -30,6 +30,44 @@ docker compose exec postgres psql -U postgres
 
 ---
 
+### [house-prices/](house-prices/)
+
+**House Prices from Comparable Sales**
+
+Predict a sale price from the listing plus what houses *of the same type* sold for nearby, shortly
+before. The house type is an unsupervised clustering of the listing.
+
+**Extensions used:**
+- PostGIS - locations and distances
+- `pg_augur` - KMeans house types, XGBoost price models (augur repo)
+- `pg_feature` - comparable sales within 500 m, of the same type, as of each sale
+
+**Quick start:**
+```bash
+cd house-prices
+PGDATABASE=houses ./run.sh
+```
+
+### [king-county/](king-county/)
+
+**Comparable Sales on Real Data**
+
+The same pipeline on 21,613 real King County house sales (OpenML, CC0): under a random split
+the comparables do not help, holding out the latest sales they cut the error by 1–6%.
+
+**Extensions used:**
+- PostGIS - locations and distances
+- `pg_augur` - KMeans house types, XGBoost price models with a time split (`split ... by:`)
+- `pg_feature` - comparable sales, a sale known the day after it (`known_after`)
+
+**Quick start:**
+```bash
+cd king-county
+PGDATABASE=kc ./run.sh      # downloads the data on first run
+```
+
+---
+
 ## Prerequisites
 
 ### Docker (Recommended)

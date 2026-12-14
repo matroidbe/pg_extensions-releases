@@ -9,9 +9,11 @@ use pgrx::prelude::*;
 use std::ffi::CString;
 
 mod dfs;
+mod interesting_values;
 mod primitives;
 mod relationships;
 mod schema;
+mod spatial;
 mod sql_gen;
 mod time_indexes;
 
@@ -98,7 +100,7 @@ pub extern "C-unwind" fn _PG_init() {
     pgrx::GucRegistry::define_string_guc(
         c"pg_feature.default_agg_primitives",
         c"Default aggregation primitives",
-        c"Comma-separated list of aggregation primitives (default: sum,mean,count,max,min)",
+        c"Comma-separated list of aggregation primitives (default: count,sum,mean,max,min,time_since_last,time_since_first)",
         &DEFAULT_AGG_PRIMITIVES,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
@@ -138,6 +140,7 @@ CREATE TABLE IF NOT EXISTS pgft.time_indexes (
     table_name TEXT NOT NULL,
     time_column TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
+    known_after INTERVAL,
     UNIQUE(schema_name, table_name)
 );
 
@@ -188,6 +191,33 @@ CREATE TABLE IF NOT EXISTS pgft.feature_matrices (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- Pinned interesting values (conditional aggregations)
+CREATE TABLE IF NOT EXISTS pgft.interesting_values (
+    id SERIAL PRIMARY KEY,
+    schema_name TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    column_name TEXT NOT NULL,
+    pinned_values TEXT[] NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(schema_name, table_name, column_name)
+);
+
+-- Spatial relationships: rows of a table related to the rows of another table
+-- within a radius (meters), through PostGIS geo columns
+CREATE TABLE IF NOT EXISTS pgft.spatial_relationships (
+    id SERIAL PRIMARY KEY,
+    table_schema TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    column_name TEXT NOT NULL,
+    other_schema TEXT NOT NULL,
+    other_table TEXT NOT NULL,
+    other_column TEXT NOT NULL,
+    radius DOUBLE PRECISION NOT NULL,
+    relationship_name TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(table_schema, table_name, column_name, other_schema, other_table, other_column, radius)
+);
+
 -- Create indexes for better query performance
 CREATE INDEX IF NOT EXISTS idx_time_indexes_table ON pgft.time_indexes(schema_name, table_name);
 CREATE INDEX IF NOT EXISTS idx_relationships_parent ON pgft.relationships(parent_schema, parent_table);
@@ -215,13 +245,10 @@ pub(crate) fn get_default_agg_primitives() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_else(|| {
-            vec![
-                "count".to_string(),
-                "sum".to_string(),
-                "mean".to_string(),
-                "max".to_string(),
-                "min".to_string(),
-            ]
+            primitives::DEFAULT_AGG_PRIMITIVES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
         })
 }
 
@@ -267,12 +294,18 @@ pub(crate) fn get_default_depth() -> i32 {
 /// # Arguments
 /// * `table_name` - Fully qualified table name ('schema.table' or 'table')
 /// * `time_column` - Name of the timestamp/date column
+/// * `known_after` - How long after its time a row becomes known: it feeds
+///   features only at cutoffs at least this much later (default: at once)
 ///
 /// # Returns
 /// The ID of the created time index record
 #[pg_extern]
-fn set_time_index(table_name: &str, time_column: &str) -> i64 {
-    match time_indexes::set_time_index_impl(table_name, time_column) {
+fn set_time_index(
+    table_name: &str,
+    time_column: &str,
+    known_after: default!(Option<pgrx::datum::Interval>, "NULL"),
+) -> i64 {
+    match time_indexes::set_time_index_impl(table_name, time_column, known_after) {
         Ok(id) => id,
         Err(e) => pgrx::error!("Failed to set time index: {}", e),
     }
@@ -287,6 +320,7 @@ fn list_time_indexes() -> TableIterator<
         name!(schema_name, String),
         name!(table_name, String),
         name!(time_column, String),
+        name!(known_after, Option<String>),
     ),
 > {
     match time_indexes::list_time_indexes_impl() {
@@ -424,6 +458,142 @@ fn discover_relationships(schema_name: default!(Option<&str>, "'public'")) -> i3
 }
 
 // =============================================================================
+// Interesting Values SQL Functions
+// =============================================================================
+
+/// Pin the interesting values of a column: conditional aggregations are then
+/// computed for exactly these values, whatever `max_interesting_values` is
+///
+/// # Arguments
+/// * `table_name` - Table ('schema.table' or 'table')
+/// * `column_name` - Column of any type; values are coerced to it
+/// * `pinned_values` - Values in feature order; non-empty, no NULL or duplicate
+///
+/// # Returns
+/// The id of the pinned record
+#[pg_extern]
+fn set_interesting_values(
+    table_name: &str,
+    column_name: &str,
+    pinned_values: Vec<Option<String>>,
+) -> i64 {
+    match interesting_values::set_interesting_values_impl(table_name, column_name, pinned_values) {
+        Ok(id) => id,
+        Err(e) => pgrx::error!("Failed to set interesting values: {}", e),
+    }
+}
+
+/// List pinned interesting values
+#[pg_extern]
+fn list_interesting_values() -> TableIterator<
+    'static,
+    (
+        name!(id, i64),
+        name!(schema_name, String),
+        name!(table_name, String),
+        name!(column_name, String),
+        name!(pinned_values, Vec<String>),
+    ),
+> {
+    match interesting_values::list_interesting_values_impl() {
+        Ok(rows) => TableIterator::new(rows),
+        Err(e) => pgrx::error!("Failed to list interesting values: {}", e),
+    }
+}
+
+/// Unpin a column's interesting values; true if it was pinned
+#[pg_extern]
+fn remove_interesting_values(table_name: &str, column_name: &str) -> bool {
+    match interesting_values::remove_interesting_values_impl(table_name, column_name) {
+        Ok(removed) => removed,
+        Err(e) => pgrx::error!("Failed to remove interesting values: {}", e),
+    }
+}
+
+// =============================================================================
+// Spatial Relationship SQL Functions
+// =============================================================================
+
+/// Relate each row of `table_name` to the rows of `other_table` whose geo
+/// column is within `radius` meters of its own (PostGIS geometry/geography)
+///
+/// # Arguments
+/// * `table_name` - Table ('schema.table' or 'table'), usually a target
+/// * `column_name` - Its geometry or geography column
+/// * `other_table` - The table whose nearby rows are aggregated
+/// * `other_column` - Its geometry or geography column
+/// * `radius` - Meters, >= 0 (0: touching or containing)
+/// * `relationship_name` - Optional name
+///
+/// # Returns
+/// The id of the spatial relationship (the same one registered again keeps its id)
+#[pg_extern]
+fn add_spatial_relationship(
+    table_name: &str,
+    column_name: &str,
+    other_table: &str,
+    other_column: &str,
+    radius: f64,
+    relationship_name: default!(Option<&str>, "NULL"),
+) -> i64 {
+    match spatial::add_spatial_relationship_impl(
+        table_name,
+        column_name,
+        other_table,
+        other_column,
+        radius,
+        relationship_name,
+    ) {
+        Ok(id) => id,
+        Err(e) => pgrx::error!("Failed to add spatial relationship: {}", e),
+    }
+}
+
+/// List all registered spatial relationships
+#[pg_extern]
+#[allow(clippy::type_complexity)]
+fn list_spatial_relationships() -> TableIterator<
+    'static,
+    (
+        name!(id, i64),
+        name!(table_schema, String),
+        name!(table_name, String),
+        name!(column_name, String),
+        name!(other_schema, String),
+        name!(other_table, String),
+        name!(other_column, String),
+        name!(radius, f64),
+        name!(relationship_name, Option<String>),
+    ),
+> {
+    match spatial::get_all_spatial_relationships() {
+        Ok(rels) => TableIterator::new(rels.into_iter().map(|r| {
+            (
+                r.id,
+                r.table.schema,
+                r.table.name,
+                r.column,
+                r.other.schema,
+                r.other.name,
+                r.other_column,
+                r.radius,
+                r.name,
+            )
+        })),
+        Err(e) => pgrx::error!("Failed to list spatial relationships: {}", e),
+    }
+}
+
+/// Remove a spatial relationship by id; true if it existed
+#[pg_extern]
+fn remove_spatial_relationship(relationship_id: i64) -> bool {
+    match spatial::remove_spatial_relationship_impl(relationship_id) {
+        Ok(removed) => removed,
+        Err(e) => pgrx::error!("Failed to remove spatial relationship: {}", e),
+    }
+}
+
+// =============================================================================
 // Feature Synthesis SQL Functions
 // =============================================================================
 
@@ -448,6 +618,25 @@ fn discover_relationships(schema_name: default!(Option<&str>, "'public'")) -> i3
 /// * `max_depth` - Maximum depth for stacking primitives (optional, uses GUC default)
 /// * `output_name` - Name for output materialized view (optional, defaults to project_name)
 /// * `if_exists` - 'error' or 'replace' (default: 'error')
+/// * `max_interesting_values` - Up to this many frequent values per categorical (text)
+///   child column get conditional aggregations, e.g. `orders_COUNT_WHERE_status_refunded`
+///   (default: 0, off)
+/// * `where_primitives` - Aggregations computed per interesting value (default: ['count'])
+/// * `window_ratios` - Add short-window / next-longer-window ratios of count, sum and mean
+///   features, e.g. `orders_COUNT_30d_PER_90d` (default: false)
+/// * `prune` - Drop features that are constant or duplicate an earlier one (default: false)
+/// * `ignore_columns` - Columns no primitive reads, as 'table.column' (labels, leaky columns)
+/// * `agg_trans_primitives` - Transforms applied to child columns before aggregating, e.g.
+///   `orders_PERCENT_TRUE_ordered_at_IS_WEEKEND` (default: none)
+/// * `parents` - Add features of the tables the target references: transforms of their
+///   columns, and their aggregations of their children (the target's other rows
+///   included, its own row excluded), e.g. `customers_orders_COUNT` (default: false)
+/// * `novelty_columns` - Target columns to count the parent's earlier rows with this row's value
+///   of, e.g. `accounts_events_COUNT_SAME_device_id` (0 = first time); needs `parents`
+/// * `deviations` - Compare numeric target columns with the parent's mean/std of the target's
+///   other rows, e.g. `amount_ZSCORE_accounts_events_30d`; needs `parents` (default: false)
+/// * `same_columns` - Target columns (e.g. a cluster label) whose value the rows of a spatial
+///   relationship must share with this row, e.g. `houses_WITHIN_1km_MEAN_price_SAME_cluster`
 ///
 /// # Returns
 /// Summary table with project_name, feature_count, row_count, output_name
@@ -474,6 +663,16 @@ fn synthesize_features(
     max_depth: default!(Option<i32>, "NULL"),
     output_name: default!(Option<&str>, "NULL"),
     if_exists: default!(Option<&str>, "'error'"),
+    max_interesting_values: default!(Option<i32>, 0),
+    where_primitives: default!(Option<Vec<String>>, "NULL"),
+    window_ratios: default!(Option<bool>, false),
+    prune: default!(Option<bool>, false),
+    ignore_columns: default!(Option<Vec<String>>, "NULL"),
+    agg_trans_primitives: default!(Option<Vec<String>>, "NULL"),
+    parents: default!(Option<bool>, false),
+    novelty_columns: default!(Option<Vec<String>>, "NULL"),
+    deviations: default!(Option<bool>, false),
+    same_columns: default!(Option<Vec<String>>, "NULL"),
 ) -> TableIterator<
     'static,
     (
@@ -489,6 +688,7 @@ fn synthesize_features(
     let out_name = output_name.unwrap_or(project_name);
     let exists_behavior = if_exists.unwrap_or("error");
     let cutoff_col = cutoff_time_column.unwrap_or("cutoff_time");
+    let where_prims = where_primitives.unwrap_or_else(|| vec!["count".to_string()]);
 
     // Validate if_exists
     if !["error", "replace"].contains(&exists_behavior) {
@@ -510,6 +710,16 @@ fn synthesize_features(
         tables.as_deref(),
         &agg_prims,
         &trans_prims,
+        &where_prims,
+        max_interesting_values.unwrap_or(0),
+        window_ratios.unwrap_or(false),
+        prune.unwrap_or(false),
+        ignore_columns.as_deref().unwrap_or(&[]),
+        agg_trans_primitives.as_deref().unwrap_or(&[]),
+        parents.unwrap_or(false),
+        novelty_columns.as_deref().unwrap_or(&[]),
+        deviations.unwrap_or(false),
+        same_columns.as_deref().unwrap_or(&[]),
         depth,
         out_name,
         exists_behavior,
@@ -634,7 +844,8 @@ fn list_primitives() -> TableIterator<
 > {
     let all = primitives::all_aggregation_primitives()
         .iter()
-        .chain(primitives::all_transform_primitives());
+        .chain(primitives::all_transform_primitives())
+        .chain(primitives::GEO_PRIMITIVES);
     let rows: Vec<_> = all
         .map(|p| {
             let input = match p.input() {
@@ -647,14 +858,19 @@ fn list_primitives() -> TableIterator<
                 .iter()
                 .map(|t| format!("{:?}", t).to_lowercase())
                 .collect::<Vec<_>>();
+            let kind = if primitives::GEO_PRIMITIVES
+                .iter()
+                .any(|g| g.name() == p.name())
+            {
+                "geo"
+            } else if p.is_aggregation() {
+                "aggregation"
+            } else {
+                "transform"
+            };
             (
                 p.name().to_string(),
-                if p.is_aggregation() {
-                    "aggregation"
-                } else {
-                    "transform"
-                }
-                .to_string(),
+                kind.to_string(),
                 input.to_string(),
                 (!types.is_empty()).then(|| types.join(", ")),
                 p.needs_time_index(),
@@ -1142,6 +1358,7 @@ mod tests {
                     windows := ARRAY['30 days'],
                     agg_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'aggregation'),
                     trans_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'transform'),
+                    agg_trans_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'transform'),
                     max_depth := 2, output_name := 'ap_{name}_features')"
             ))
             .unwrap();
@@ -1152,6 +1369,1092 @@ mod tests {
         }
         assert!(count("SELECT COUNT(*) FROM ap_table_features_live") > 0);
         assert!(count("SELECT COUNT(*) FROM ap_auto_features_live") > 0);
+    }
+
+    /// orders.status: paid ×3 (Alice 10, 12; Bob 20), refunded (Alice 11), cancelled (Bob 21)
+    fn setup_status(prefix: &str) {
+        setup_shop(prefix);
+        Spi::run(&format!(
+            "ALTER TABLE {p}_orders ADD COLUMN status TEXT;
+             UPDATE {p}_orders SET status = CASE id WHEN 11 THEN 'refunded' WHEN 21 THEN 'cancelled'
+                                                    ELSE 'paid' END;",
+            p = prefix
+        ))
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_conditional_aggregates() {
+        setup_status("ca");
+        Spi::run(
+            "CREATE TABLE ca_cutoffs AS SELECT id, '2100-01-01'::timestamptz AS cutoff_time FROM ca_customers;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'ca_proj', target_table := 'ca_customers', target_id := 'id',
+                cutoff_times_table := 'ca_cutoffs',
+                agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'ca_features',
+                max_interesting_values := 2,
+                where_primitives := ARRAY['count', 'sum', 'last'])",
+        )
+        .unwrap();
+        // the 2 most frequent: paid (3), then the tie refunded/cancelled by value: cancelled
+        assert!(!exists_column(
+            "ca_features",
+            "ca_orders_COUNT_WHERE_status_refunded"
+        ));
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_COUNT_WHERE_status_paid" FROM ca_features_train WHERE id = 1"#
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_SUM_amount_WHERE_status_paid"::bigint FROM ca_features_train WHERE id = 1"#
+            ),
+            250
+        );
+        // last by time among the matching rows only: Alice's latest order (12) is paid, Bob's (21) is not
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_LAST_amount_WHERE_status_paid"::bigint FROM ca_features_train WHERE id = 1"#
+            ),
+            150
+        );
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_LAST_amount_WHERE_status_paid"::bigint FROM ca_features_train WHERE id = 2"#
+            ),
+            50
+        );
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_COUNT_WHERE_status_cancelled" FROM ca_features_train WHERE id = 2"#
+            ),
+            1
+        );
+        // counts are 0, not NULL, without matching rows
+        assert_eq!(
+            count(
+                r#"SELECT "ca_orders_COUNT_WHERE_status_cancelled" FROM ca_features_train WHERE id = 3"#
+            ),
+            0
+        );
+        // _live computes them the same way
+        assert_eq!(
+            count("SELECT COUNT(*) FROM (SELECT * FROM ca_features_train EXCEPT SELECT * FROM ca_features_live) d"),
+            0
+        );
+        // unconditional features come first
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT attname::text FROM pg_attribute
+                 WHERE attrelid = 'ca_features_train'::regclass AND attnum = 2"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("ca_orders_COUNT")
+        );
+        let desc = Spi::get_one::<String>(
+            "SELECT description FROM pgft.feature_definitions
+             WHERE project_name = 'ca_proj' AND feature_name = 'ca_orders_SUM_amount_WHERE_status_paid'",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(desc.contains("where status = 'paid'"), "{desc}");
+    }
+
+    fn exists_column(rel: &str, column: &str) -> bool {
+        Spi::get_one::<bool>(&format!(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = '{rel}'::regclass
+                            AND attname = '{column}' AND NOT attisdropped)"
+        ))
+        .unwrap()
+        .unwrap_or(false)
+    }
+
+    /// Columns with one value, or more than 100, are not categorical
+    #[pg_test]
+    fn test_interesting_values_need_categorical_columns() {
+        setup_status("ic");
+        Spi::run(
+            "ALTER TABLE ic_orders ADD COLUMN channel TEXT DEFAULT 'web', ADD COLUMN note TEXT;
+             INSERT INTO ic_orders (id, customer_id, amount, ordered_at, status, note)
+               SELECT 1000 + g, 3, g, '2024-03-01', 'paid', 'note ' || g FROM generate_series(1, 101) g;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'ic_proj', target_table := 'ic_customers', target_id := 'id',
+                agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'ic_features', max_interesting_values := 3)",
+        )
+        .unwrap();
+        let cond = |pattern: &str| {
+            count(&format!(
+                "SELECT COUNT(*) FROM pgft.feature_definitions
+                 WHERE project_name = 'ic_proj' AND feature_name LIKE '{pattern}'"
+            ))
+        };
+        assert_eq!(cond("%WHERE_status%"), 3);
+        assert_eq!(cond("%WHERE_channel%"), 0);
+        assert_eq!(cond("%WHERE_note%"), 0);
+        // where_primitives defaults to count
+        assert!(exists_column(
+            "ic_features",
+            "ic_orders_COUNT_WHERE_status_paid"
+        ));
+    }
+
+    /// Every aggregation renders valid SQL as a where-primitive, in every cutoff mode
+    #[pg_test]
+    fn test_where_primitives_all_modes() {
+        setup_status("wp");
+        Spi::run(
+            "ALTER TABLE wp_orders ADD COLUMN gift BOOLEAN DEFAULT false;
+             CREATE TABLE wp_cutoffs AS SELECT id, '2024-03-01'::timestamptz AS cutoff_time FROM wp_customers;",
+        )
+        .unwrap();
+        let modes = [
+            ("none", ""),
+            ("single", "cutoff_time := '2024-03-01'::timestamptz,"),
+            ("table", "cutoff_times_table := 'wp_cutoffs',"),
+            ("auto", "cutoff_interval := '1 month',"),
+        ];
+        for (name, cutoff) in modes {
+            Spi::run(&format!(
+                "SELECT * FROM pgft.synthesize_features(
+                    project_name := 'wp_{name}', target_table := 'wp_customers', target_id := 'id',
+                    {cutoff}
+                    windows := ARRAY['30 days'],
+                    agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                    max_depth := 1, output_name := 'wp_{name}_features',
+                    max_interesting_values := 2,
+                    where_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'aggregation'))"
+            ))
+            .unwrap();
+            assert!(
+                count(&format!(
+                    "SELECT COUNT(*) FROM pgft.feature_definitions
+                     WHERE project_name = 'wp_{name}' AND feature_name LIKE '%_WHERE_%'"
+                )) > 10,
+                "{name}"
+            );
+            assert!(
+                count(&format!("SELECT COUNT(*) FROM wp_{name}_features")) > 0,
+                "{name}"
+            );
+        }
+        assert!(count("SELECT COUNT(*) FROM wp_table_features_live") > 0);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "max_interesting_values must not be negative")]
+    fn test_negative_interesting_values_rejected() {
+        setup_status("ni");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('ni_proj', 'ni_customers', 'id',
+                max_interesting_values := -1)",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "where_primitives")]
+    fn test_transform_where_primitive_rejected() {
+        setup_status("tw");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('tw_proj', 'tw_customers', 'id',
+                max_interesting_values := 2, where_primitives := ARRAY['year'])",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_window_ratios() {
+        setup_shop("wr");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'wr_proj', target_table := 'wr_customers', target_id := 'id',
+                cutoff_time := '2024-03-31'::timestamptz,
+                windows := ARRAY['90 days', '30 days'],
+                agg_primitives := ARRAY['count', 'sum', 'max'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'wr_features', window_ratios := true)",
+        )
+        .unwrap();
+        let ratio = |col: &str, id: i32| {
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT "{col}"::float8 FROM wr_features WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // Alice: 1 order in the last 30 days, 3 in the last 90; amounts 150 of 250
+        assert!((ratio("wr_orders_COUNT_30d_PER_90d", 1).unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        assert!((ratio("wr_orders_SUM_amount_30d_PER_90d", 1).unwrap() - 0.6).abs() < 1e-9);
+        // Bob: none in the last 30 days, 2 in the last 90
+        assert_eq!(ratio("wr_orders_COUNT_30d_PER_90d", 2), Some(0.0));
+        // Carol: no orders at all, so no ratio
+        assert_eq!(ratio("wr_orders_COUNT_30d_PER_90d", 3), None);
+        assert!(!exists_column(
+            "wr_features",
+            "wr_orders_MAX_amount_30d_PER_90d"
+        ));
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT primitive FROM pgft.feature_definitions
+                 WHERE project_name = 'wr_proj' AND feature_name = 'wr_orders_SUM_amount_30d_PER_90d'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("ratio(sum)")
+        );
+    }
+
+    #[pg_test]
+    fn test_prune_drops_constant_and_duplicate_features() {
+        setup_shop("pr");
+        let (feature_count, output): (Option<i32>, Option<String>) = Spi::get_two(
+            "CREATE TABLE pr_cutoffs AS SELECT id, '2100-01-01'::timestamptz AS cutoff_time FROM pr_customers;
+             SELECT feature_count, output_name FROM pgft.synthesize_features(
+                project_name := 'pr_proj', target_table := 'pr_customers', target_id := 'id',
+                cutoff_times_table := 'pr_cutoffs',
+                agg_primitives := ARRAY['count', 'sum', 'num_unique'],
+                trans_primitives := ARRAY['is_null'],
+                max_depth := 1, output_name := 'pr_features', prune := true)",
+        )
+        .unwrap();
+        assert_eq!(output.as_deref(), Some("public.pr_features"));
+        // name_IS_NULL and signup_IS_NULL are always false; NUM_UNIQUE_ordered_at equals COUNT
+        for dropped in [
+            "name_IS_NULL",
+            "signup_IS_NULL",
+            "pr_orders_NUM_UNIQUE_ordered_at",
+        ] {
+            assert!(!exists_column("pr_features", dropped), "{dropped}");
+            assert!(!exists_column("pr_features_train", dropped), "{dropped}");
+            assert!(!exists_column("pr_features_live", dropped), "{dropped}");
+        }
+        for kept in [
+            "pr_orders_COUNT",
+            "pr_orders_SUM_amount",
+            "pr_orders_NUM_UNIQUE_amount",
+        ] {
+            assert!(exists_column("pr_features_train", kept), "{kept}");
+        }
+        assert_eq!(feature_count, Some(3));
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'pr_proj'"),
+            3
+        );
+        assert_eq!(
+            count("SELECT feature_count::bigint FROM pgft.feature_matrices WHERE project_name = 'pr_proj'"),
+            3
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM (SELECT * FROM pr_features_train EXCEPT SELECT * FROM pr_features_live) d"),
+            0
+        );
+    }
+
+    /// Without prune, the same call keeps everything
+    #[pg_test]
+    fn test_prune_is_off_by_default() {
+        setup_shop("po");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'po_proj', target_table := 'po_customers', target_id := 'id',
+                agg_primitives := ARRAY['count', 'num_unique'], trans_primitives := ARRAY['is_null'],
+                max_depth := 1, output_name := 'po_features')",
+        )
+        .unwrap();
+        assert!(exists_column("po_features", "name_IS_NULL"));
+        assert!(exists_column(
+            "po_features",
+            "po_orders_NUM_UNIQUE_ordered_at"
+        ));
+    }
+
+    #[pg_test]
+    fn test_pinned_interesting_values() {
+        setup_status("pv");
+        Spi::run(
+            "SELECT pgft.set_interesting_values('pv_orders', 'status', ARRAY['refunded', 'chargeback']);
+             SELECT pgft.set_interesting_values('pv_orders', 'amount', ARRAY['100']);
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'pv_proj', target_table := 'pv_customers', target_id := 'id',
+                agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'pv_features')",
+        )
+        .unwrap();
+        // pinned values are used without max_interesting_values, in the given order
+        let cond: Vec<String> = Spi::connect(|c| {
+            c.select(
+                "SELECT feature_name FROM pgft.feature_definitions
+                 WHERE project_name = 'pv_proj' AND feature_name LIKE '%WHERE%' ORDER BY id",
+                None,
+                &[],
+            )
+            .unwrap()
+            .map(|r| r.get::<String>(1).unwrap().unwrap())
+            .collect()
+        });
+        // column order: amount comes before status
+        assert_eq!(
+            cond,
+            vec![
+                "pv_orders_COUNT_WHERE_amount_100",
+                "pv_orders_COUNT_WHERE_status_refunded",
+                "pv_orders_COUNT_WHERE_status_chargeback",
+            ]
+        );
+        // a numeric column: the literal is coerced to its type
+        assert_eq!(
+            count(r#"SELECT "pv_orders_COUNT_WHERE_amount_100" FROM pv_features WHERE id = 1"#),
+            1
+        );
+        assert_eq!(
+            count(
+                r#"SELECT "pv_orders_COUNT_WHERE_status_chargeback" FROM pv_features WHERE id = 1"#
+            ),
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.list_interesting_values() WHERE table_name = 'pv_orders'"),
+            2
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<String>>(
+                "SELECT pinned_values FROM pgft.list_interesting_values() WHERE column_name = 'status'"
+            )
+            .unwrap(),
+            Some(vec!["refunded".to_string(), "chargeback".to_string()])
+        );
+
+        // pinning again replaces; discovery still covers unpinned columns
+        Spi::run(
+            "SELECT pgft.set_interesting_values('pv_orders', 'status', ARRAY['cancelled']);
+             SELECT pgft.remove_interesting_values('pv_orders', 'amount');",
+        )
+        .unwrap();
+        assert!(!Spi::get_one::<bool>(
+            "SELECT pgft.remove_interesting_values('pv_orders', 'amount')"
+        )
+        .unwrap()
+        .unwrap());
+        Spi::run(
+            "ALTER TABLE pv_orders ADD COLUMN channel TEXT;
+             UPDATE pv_orders SET channel = CASE WHEN id < 20 THEN 'web' ELSE 'store' END;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'pv_proj', target_table := 'pv_customers', target_id := 'id',
+                agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'pv_features', if_exists := 'replace',
+                max_interesting_values := 1)",
+        )
+        .unwrap();
+        assert!(exists_column(
+            "pv_features",
+            "pv_orders_COUNT_WHERE_status_cancelled"
+        ));
+        assert!(!exists_column(
+            "pv_features",
+            "pv_orders_COUNT_WHERE_status_paid"
+        ));
+        assert!(exists_column(
+            "pv_features",
+            "pv_orders_COUNT_WHERE_channel_web"
+        ));
+        assert!(!exists_column(
+            "pv_features",
+            "pv_orders_COUNT_WHERE_amount_100"
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "no column")]
+    fn test_pin_unknown_column_rejected() {
+        setup_status("pu");
+        Spi::run("SELECT pgft.set_interesting_values('pu_orders', 'nope', ARRAY['x'])").unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "duplicate")]
+    fn test_pin_duplicate_value_rejected() {
+        setup_status("pd");
+        Spi::run("SELECT pgft.set_interesting_values('pd_orders', 'status', ARRAY['a', 'a'])")
+            .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "NULL")]
+    fn test_pin_null_value_rejected() {
+        setup_status("pn");
+        Spi::run("SELECT pgft.set_interesting_values('pn_orders', 'status', ARRAY['a', NULL])")
+            .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "at least one value")]
+    fn test_pin_empty_rejected() {
+        setup_status("pe");
+        Spi::run("SELECT pgft.set_interesting_values('pe_orders', 'status', ARRAY[]::text[])")
+            .unwrap();
+    }
+
+    #[pg_test]
+    fn test_ignore_columns() {
+        setup_status("ig");
+        Spi::run(
+            "SELECT pgft.set_interesting_values('ig_orders', 'status', ARRAY['paid']);
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'ig_proj', target_table := 'ig_customers', target_id := 'id',
+                agg_primitives := ARRAY['count', 'sum', 'max'], trans_primitives := ARRAY['year', 'num_characters'],
+                max_depth := 2, output_name := 'ig_features',
+                ignore_columns := ARRAY['ig_orders.amount', 'public.ig_customers.name', 'ig_orders.status'])",
+        )
+        .unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'ig_proj'
+                   AND (feature_name LIKE '%amount%' OR feature_name LIKE '%name%' OR feature_name LIKE '%status%')"),
+            0
+        );
+        assert!(exists_column("ig_features", "ig_orders_COUNT"));
+        assert!(exists_column("ig_features", "signup_YEAR"));
+        assert!(exists_column(
+            "ig_features",
+            "ig_orders_SUM_ig_items_SUM_qty"
+        ));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "ignore_columns")]
+    fn test_ignore_unknown_column_rejected() {
+        setup_status("iu");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('iu_proj', 'iu_customers', 'id',
+                ignore_columns := ARRAY['iu_orders.nope'])",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_aggregated_transforms() {
+        setup_shop("at");
+        Spi::run(
+            "CREATE TABLE at_cutoffs AS SELECT id, '2100-01-01'::timestamptz AS cutoff_time FROM at_customers;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'at_proj', target_table := 'at_customers', target_id := 'id',
+                cutoff_times_table := 'at_cutoffs',
+                agg_primitives := ARRAY['count', 'mean', 'percent_true', 'num_unique'],
+                trans_primitives := ARRAY[]::text[], max_depth := 1, output_name := 'at_features',
+                agg_trans_primitives := ARRAY['month', 'is_weekend'])",
+        )
+        .unwrap();
+        // Alice ordered in months 1, 2 and 3
+        assert_eq!(
+            count(
+                r#"SELECT "at_orders_NUM_UNIQUE_ordered_at_MONTH" FROM at_features_train WHERE id = 1"#
+            ),
+            3
+        );
+        assert_eq!(
+            count(
+                r#"SELECT "at_orders_MEAN_ordered_at_MONTH"::bigint FROM at_features_train WHERE id = 1"#
+            ),
+            2
+        );
+        // Bob: 2024-02-20 (Tuesday) and 2024-03-01 (Friday)
+        assert_eq!(
+            count(
+                r#"SELECT "at_orders_PERCENT_TRUE_ordered_at_IS_WEEKEND"::bigint FROM at_features_train WHERE id = 2"#
+            ),
+            0
+        );
+        assert!(!exists_column(
+            "at_features",
+            "at_orders_COUNT_ordered_at_MONTH"
+        ));
+        assert_eq!(
+            count("SELECT COUNT(*) FROM (SELECT * FROM at_features_train EXCEPT SELECT * FROM at_features_live) d"),
+            0
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "agg_trans_primitives")]
+    fn test_agg_trans_rejects_aggregations() {
+        setup_shop("ar");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('ar_proj', 'ar_customers', 'id',
+                agg_trans_primitives := ARRAY['sum'])",
+        )
+        .unwrap();
+    }
+
+    /// Target orders, one cutoff per order at its own time: the customer's history so far
+    #[pg_test]
+    fn test_parent_features() {
+        setup_shop("pa");
+        Spi::run(
+            "CREATE TABLE pa_tickets (id INT PRIMARY KEY, customer_id INT REFERENCES pa_customers(id),
+                                      minutes INT, opened_at TIMESTAMPTZ);
+             INSERT INTO pa_tickets VALUES (1, 1, 10, '2024-02-01'), (2, 1, 20, '2024-04-01');
+             SELECT pgft.add_relationship('pa_customers', 'id', 'pa_tickets', 'customer_id');
+             SELECT pgft.set_time_index('pa_tickets', 'opened_at');
+             CREATE TABLE pa_cutoffs AS SELECT id, ordered_at AS cutoff_time FROM pa_orders;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'pa_proj', target_table := 'pa_orders', target_id := 'id',
+                cutoff_times_table := 'pa_cutoffs',
+                agg_primitives := ARRAY['count', 'sum'], trans_primitives := ARRAY['time_since'],
+                max_depth := 2, output_name := 'pa_features', parents := true)",
+        )
+        .unwrap();
+        let v = |col: &str, id: i32| {
+            Spi::get_one::<i64>(&format!(
+                r#"SELECT "{col}"::bigint FROM pa_features_train WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // Alice's orders: 10 (Jan 15, 100), 11 (Feb 15, NULL), 12 (Mar 15, 150)
+        // at order 12 she has 2 *other* orders so far, worth 100
+        assert_eq!(v("pa_customers_pa_orders_COUNT", 12), Some(2));
+        assert_eq!(v("pa_customers_pa_orders_SUM_amount", 12), Some(100));
+        // her first order sees none: never its own row, never later ones
+        assert_eq!(v("pa_customers_pa_orders_COUNT", 10), Some(0));
+        assert_eq!(v("pa_customers_pa_orders_SUM_amount", 10), None);
+        // tickets: one opened before order 12, the other after
+        assert_eq!(v("pa_customers_pa_tickets_COUNT", 12), Some(1));
+        assert_eq!(v("pa_customers_pa_tickets_SUM_minutes", 12), Some(10));
+        // tenure at order 10: Jan 1 -> Jan 15
+        assert_eq!(v("pa_customers_signup_TIME_SINCE", 10), Some(14 * 86400));
+        // the items below each order still come through
+        assert_eq!(v("pa_items_COUNT", 10), Some(2));
+        // _live computes the same SQL as of now(): all other orders and tickets
+        assert_eq!(
+            count(r#"SELECT "pa_customers_pa_orders_COUNT" FROM pa_features_live WHERE id = 12"#),
+            2
+        );
+        assert_eq!(
+            count(r#"SELECT "pa_customers_pa_tickets_COUNT" FROM pa_features_live WHERE id = 12"#),
+            2
+        );
+        assert_eq!(
+            Spi::get_one::<i32>(
+                "SELECT depth FROM pgft.feature_definitions
+                 WHERE project_name = 'pa_proj' AND feature_name = 'pa_customers_pa_orders_COUNT'"
+            )
+            .unwrap(),
+            Some(2)
+        );
+    }
+
+    /// ignore_columns keeps a label on the target out of the siblings' aggregations
+    #[pg_test]
+    fn test_parent_features_respect_ignore_columns() {
+        setup_shop("pl");
+        Spi::run(
+            "ALTER TABLE pl_orders ADD COLUMN returned INT DEFAULT 0;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'pl_proj', target_table := 'pl_orders', target_id := 'id',
+                agg_primitives := ARRAY['sum'], trans_primitives := ARRAY[]::text[],
+                max_depth := 2, output_name := 'pl_features', parents := true,
+                ignore_columns := ARRAY['pl_orders.returned'])",
+        )
+        .unwrap();
+        assert!(exists_column(
+            "pl_features",
+            "pl_customers_pl_orders_SUM_amount"
+        ));
+        assert!(!exists_column(
+            "pl_features",
+            "pl_customers_pl_orders_SUM_returned"
+        ));
+    }
+
+    /// Parent features are off by default
+    #[pg_test]
+    fn test_parent_features_off_by_default() {
+        setup_shop("pf");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'pf_proj', target_table := 'pf_orders', target_id := 'id',
+                agg_primitives := ARRAY['count'], max_depth := 2, output_name := 'pf_features')",
+        )
+        .unwrap();
+        assert!(!exists_column(
+            "pf_features",
+            "pf_customers_pf_orders_COUNT"
+        ));
+    }
+
+    /// Every 0.5.0 option at once, with orders (which has a parent) as target, in each cutoff mode
+    #[pg_test]
+    fn test_all_options_all_modes() {
+        setup_status("ao");
+        Spi::run(
+            "CREATE TABLE ao_tickets (id INT PRIMARY KEY, customer_id INT REFERENCES ao_customers(id),
+                                      kind TEXT, opened_at TIMESTAMPTZ);
+             INSERT INTO ao_tickets VALUES (1, 1, 'bug', '2024-02-01'), (2, 2, 'billing', '2024-03-01');
+             SELECT pgft.add_relationship('ao_customers', 'id', 'ao_tickets', 'customer_id');
+             SELECT pgft.set_time_index('ao_tickets', 'opened_at');
+             ALTER TABLE ao_items ADD COLUMN added_at TIMESTAMPTZ DEFAULT '2024-02-01', ADD COLUMN size TEXT;
+             UPDATE ao_items SET size = CASE WHEN qty > 2 THEN 'big' ELSE 'small' END;
+             SELECT pgft.set_time_index('ao_items', 'added_at');
+             CREATE TABLE ao_cutoffs AS SELECT id, ordered_at AS cutoff_time FROM ao_orders;",
+        )
+        .unwrap();
+        let modes = [
+            ("none", ""),
+            ("single", "cutoff_time := '2024-03-01'::timestamptz,"),
+            ("table", "cutoff_times_table := 'ao_cutoffs',"),
+            ("auto", "cutoff_interval := '1 month',"),
+        ];
+        for (name, cutoff) in modes {
+            Spi::run(&format!(
+                "SELECT * FROM pgft.synthesize_features(
+                    project_name := 'ao_{name}', target_table := 'ao_orders', target_id := 'id',
+                    {cutoff}
+                    windows := ARRAY['30 days', '90 days'],
+                    agg_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'aggregation'),
+                    trans_primitives := (SELECT array_agg(name) FROM pgft.list_primitives() WHERE primitive_type = 'transform'),
+                    agg_trans_primitives := ARRAY['month', 'is_weekend', 'time_since'],
+                    max_interesting_values := 2, where_primitives := ARRAY['count', 'sum', 'last'],
+                    window_ratios := true, parents := true, prune := true,
+                    novelty_columns := ARRAY['status'], deviations := true,
+                    max_depth := 2, output_name := 'ao_{name}_features')"
+            ))
+            .unwrap();
+            assert!(
+                count(&format!("SELECT COUNT(*) FROM ao_{name}_features")) > 0,
+                "{name}"
+            );
+            // the catalog lists exactly the matrix's feature columns, after pruning
+            assert_eq!(
+                count(&format!(
+                    "SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'ao_{name}'"
+                )),
+                count(&format!(
+                    "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = 'ao_{name}_features'::regclass
+                     AND attnum > 0 AND attname NOT IN ('id', 'cutoff_time')"
+                )),
+                "{name}"
+            );
+        }
+        // auto: items' times are all equal, so one cutoff and a one-row matrix, where
+        // every feature is constant; the per-order cutoffs keep parent features
+        for kind in [
+            "ao_customers_ao_orders_%",
+            "ao_customers_ao_tickets_%",
+            "%_PER_%",
+        ] {
+            assert!(
+                count(&format!(
+                    "SELECT COUNT(*) FROM pgft.feature_definitions
+                     WHERE project_name = 'ao_table' AND feature_name LIKE '{kind}'"
+                )) > 0,
+                "{kind}"
+            );
+        }
+        assert!(count("SELECT COUNT(*) FROM ao_table_features_live") > 0);
+        assert!(count("SELECT COUNT(*) FROM ao_auto_features_live") > 0);
+    }
+
+    /// A synthetic fraud event log: normal purchases per account on its own device, a
+    /// device shared by accounts 2-4, then for account 1 a password reset and, ten minutes
+    /// later, a 900 purchase on the shared device (event 999)
+    /// customers (home: geography) <- orders (location: geography, ordered_at);
+    /// stores (location: geometry, SRID 4326). Brussels and Lisbon are ~1700 km apart.
+    fn setup_geo() {
+        Spi::run(
+            "CREATE EXTENSION IF NOT EXISTS postgis;
+             CREATE TABLE geo_customers (id INT PRIMARY KEY, home geography(Point, 4326));
+             CREATE TABLE geo_orders (id INT PRIMARY KEY,
+                                      customer_id INT REFERENCES geo_customers(id),
+                                      location geography(Point, 4326), ordered_at TIMESTAMPTZ);
+             CREATE TABLE geo_stores (id INT PRIMARY KEY, location geometry(Point, 4326),
+                                      size NUMERIC, opened_at TIMESTAMPTZ);
+             INSERT INTO geo_customers VALUES (1, 'SRID=4326;POINT(4.3517 50.8503)'), (2, NULL);
+             INSERT INTO geo_orders VALUES
+               (10, 1, 'SRID=4326;POINT(4.3517 50.8503)', '2024-03-01 10:00'),
+               (11, 1, 'SRID=4326;POINT(-9.1393 38.7223)', '2024-03-01 10:20'),
+               (12, 1, NULL, '2024-03-01 11:00'),
+               (13, 1, 'SRID=4326;POINT(4.3520 50.8505)', '2024-03-02 09:00'),
+               (20, 2, 'SRID=4326;POINT(4.3517 50.8503)', '2024-03-01 12:00');
+             INSERT INTO geo_stores VALUES
+               (1, 'SRID=4326;POINT(4.3570 50.8503)'::geometry, 100, '2024-01-01'),
+               (2, 'SRID=4326;POINT(4.3517 50.8550)'::geometry, 300, '2024-03-01 11:30'),
+               (3, 'SRID=4326;POINT(-9.1393 38.7223)'::geometry, 50, '2024-01-01');
+             SELECT pgft.add_relationship('geo_customers', 'id', 'geo_orders', 'customer_id');
+             SELECT pgft.set_time_index('geo_orders', 'ordered_at');
+             SELECT pgft.set_time_index('geo_stores', 'opened_at');
+             SELECT pgft.add_spatial_relationship('geo_orders', 'location',
+                                                  'geo_stores', 'location', 1000);",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_spatial_relationship_registry() {
+        setup_geo();
+        let id = Spi::get_one::<i64>(
+            "SELECT pgft.add_spatial_relationship('geo_orders', 'location', 'geo_stores', 'location', 1000, 'near')",
+        )
+        .unwrap()
+        .unwrap();
+        // the same one again keeps its id, renamed
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM pgft.list_spatial_relationships()").unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            Spi::get_one::<String>(&format!(
+                "SELECT relationship_name FROM pgft.list_spatial_relationships() WHERE id = {id}"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some("near")
+        );
+        assert_eq!(
+            Spi::get_one::<f64>("SELECT radius FROM pgft.list_spatial_relationships()").unwrap(),
+            Some(1000.0)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(&format!("SELECT pgft.remove_spatial_relationship({id})"))
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(&format!("SELECT pgft.remove_spatial_relationship({id})"))
+                .unwrap(),
+            Some(false)
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "is not a geometry or geography column")]
+    fn test_spatial_relationship_needs_geo_columns() {
+        setup_geo();
+        Spi::run("SELECT pgft.add_spatial_relationship('geo_orders', 'location', 'geo_stores', 'size', 100)")
+            .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "radius must be a finite number of meters >= 0")]
+    fn test_spatial_relationship_rejects_negative_radius() {
+        setup_geo();
+        Spi::run("SELECT pgft.add_spatial_relationship('geo_orders', 'location', 'geo_stores', 'location', -1)")
+            .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "Column not found")]
+    fn test_spatial_relationship_rejects_unknown_column() {
+        setup_geo();
+        Spi::run("SELECT pgft.add_spatial_relationship('geo_orders', 'nowhere', 'geo_stores', 'location', 1)")
+            .unwrap();
+    }
+
+    #[pg_test]
+    fn test_geographic_features() {
+        setup_geo();
+        Spi::run(
+            "CREATE TABLE geo_cutoffs AS SELECT id, ordered_at AS cutoff_time FROM geo_orders;",
+        )
+        .unwrap();
+        // matrix with per-row cutoffs (lateral) and without cutoff (grouped)
+        for (output, cutoff) in [
+            ("geo_rows", "cutoff_times_table := 'geo_cutoffs'"),
+            ("geo_all", "cutoff_time := NULL"),
+        ] {
+            Spi::run(&format!(
+                "SELECT * FROM pgft.synthesize_features(
+                    project_name := '{output}', target_table := 'geo_orders', target_id := 'id',
+                    {cutoff}, agg_primitives := ARRAY['count', 'mean'],
+                    trans_primitives := ARRAY[]::text[], max_depth := 2,
+                    output_name := '{output}', parents := true)"
+            ))
+            .unwrap();
+        }
+        let f = |table: &str, col: &str, id: i32| {
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT "{col}"::float8 FROM {table} WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        let rows = |col: &str, id: i32| f("geo_rows", col, id);
+
+        // within 1 km: store 1 (~370 m east) for the Brussels orders; store 2 (~520 m
+        // north) only opened at 11:30, so order 13 (next day) sees it, order 10 does not
+        assert_eq!(rows("geo_stores_WITHIN_1km_COUNT", 10), Some(1.0));
+        assert_eq!(rows("geo_stores_WITHIN_1km_COUNT", 13), Some(2.0));
+        assert_eq!(rows("geo_stores_WITHIN_1km_MEAN_size", 13), Some(200.0));
+        assert_eq!(rows("geo_stores_WITHIN_1km_COUNT", 11), Some(1.0));
+        // no location: NULL, not 0
+        assert_eq!(rows("geo_stores_WITHIN_1km_COUNT", 12), None);
+        let near = rows("geo_stores_NEAREST_DISTANCE", 10).unwrap();
+        assert!((300.0..450.0).contains(&near), "{near}");
+        assert!(rows("geo_stores_NEAREST_DISTANCE", 11).unwrap() < 1.0);
+
+        // distance from the customer's home
+        assert!(rows("location_DISTANCE_geo_customers_home", 10).unwrap() < 1.0);
+        let away = rows("location_DISTANCE_geo_customers_home", 11).unwrap();
+        assert!((1_650_000.0..1_800_000.0).contains(&away), "{away}");
+        assert_eq!(rows("location_DISTANCE_geo_customers_home", 20), None);
+
+        // travel: Brussels 10:00 -> Lisbon 10:20 is ~1430 m/s, impossible
+        assert_eq!(rows("location_SPEED_PREV_geo_customers", 10), None);
+        let speed = rows("location_SPEED_PREV_geo_customers", 11).unwrap();
+        assert!((1_350.0..1_500.0).contains(&speed), "{speed}");
+        assert!((rows("location_DISTANCE_PREV_geo_customers", 11).unwrap() - away).abs() < 1.0);
+        // order 13's previous located order is 11 (12 has no location): back from Lisbon
+        let back = rows("location_DISTANCE_PREV_geo_customers", 13).unwrap();
+        assert!((1_650_000.0..1_800_000.0).contains(&back), "{back}");
+        // customer 2's only order: no previous one
+        assert_eq!(rows("location_DISTANCE_PREV_geo_customers", 20), None);
+
+        // without a cutoff every store is visible
+        assert_eq!(f("geo_all", "geo_stores_WITHIN_1km_COUNT", 10), Some(2.0));
+        // the live view computes the same features
+        assert_eq!(
+            Spi::get_one::<f64>(
+                r#"SELECT "geo_stores_WITHIN_1km_COUNT"::float8 FROM geo_rows_live WHERE id = 10"#
+            )
+            .unwrap(),
+            Some(2.0)
+        );
+        // explained like other features
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT primitive FROM pgft.list_features('geo_rows')
+                 WHERE feature_name = 'location_SPEED_PREV_geo_customers'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("speed")
+        );
+    }
+
+    #[pg_test]
+    fn test_same_cluster_nearby() {
+        // flats (odd ids, ~200k) and villas (even ids, ~800k) mixed along one Brussels
+        // street, a villa in Lisbon, and a house without a cluster; one sale a day
+        Spi::run(
+            "CREATE EXTENSION IF NOT EXISTS postgis;
+             CREATE TABLE sc_houses (id INT PRIMARY KEY, location geography(Point, 4326),
+                                     cluster TEXT, price NUMERIC, sold_at TIMESTAMPTZ);
+             INSERT INTO sc_houses
+               SELECT i, ST_SetSRID(ST_MakePoint(4.3517 + i * 0.0005, 50.8503), 4326)::geography,
+                      CASE WHEN i % 2 = 1 THEN 'flat' ELSE 'villa' END,
+                      CASE WHEN i % 2 = 1 THEN 200000 ELSE 800000 END + i * 1000,
+                      '2024-01-01'::timestamptz + i * interval '1 day'
+               FROM generate_series(1, 8) i;
+             INSERT INTO sc_houses VALUES
+               (9, 'SRID=4326;POINT(-9.1393 38.7223)', 'villa', 900000, '2024-01-03'),
+               (10, 'SRID=4326;POINT(4.3530 50.8503)', NULL, 500000, '2024-01-20');
+             SELECT pgft.set_time_index('sc_houses', 'sold_at');
+             SELECT pgft.add_spatial_relationship('sc_houses', 'location', 'sc_houses', 'location', 1000);
+             CREATE TABLE sc_cutoffs AS SELECT id, sold_at AS cutoff_time FROM sc_houses;
+             SELECT * FROM pgft.synthesize_features(
+                 project_name := 'sc', target_table := 'sc_houses', target_id := 'id',
+                 cutoff_times_table := 'sc_cutoffs', agg_primitives := ARRAY['count', 'mean'],
+                 trans_primitives := ARRAY[]::text[], max_depth := 1, output_name := 'sc_features',
+                 same_columns := ARRAY['cluster']);",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let f = |col: &str, id: i32| {
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT "{col}"::float8 FROM sc_features_train WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // villa 8 at its sale: the earlier villas nearby (2, 4, 6), not itself, not
+        // Lisbon, not the flats
+        assert_eq!(f("sc_houses_WITHIN_1km_COUNT_SAME_cluster", 8), Some(3.0));
+        assert_eq!(
+            f("sc_houses_WITHIN_1km_MEAN_price_SAME_cluster", 8),
+            Some(804000.0)
+        );
+        // ... while the plain mean mixes both types
+        assert_eq!(f("sc_houses_WITHIN_1km_COUNT", 8), Some(7.0));
+        let mixed = f("sc_houses_WITHIN_1km_MEAN_price", 8).unwrap();
+        assert!((461000.0..461300.0).contains(&mixed), "{mixed}");
+        // villa 2: only flat 1 sold before it
+        assert_eq!(f("sc_houses_WITHIN_1km_COUNT_SAME_cluster", 2), Some(0.0));
+        assert_eq!(f("sc_houses_WITHIN_1km_MEAN_price_SAME_cluster", 2), None);
+        // no cluster: no same features, the plain ones still there
+        assert_eq!(f("sc_houses_WITHIN_1km_COUNT_SAME_cluster", 10), None);
+        assert_eq!(f("sc_houses_WITHIN_1km_COUNT", 10), Some(8.0));
+    }
+
+    #[pg_test]
+    fn test_known_after_keeps_same_day_sales_apart() {
+        // sales registered by date: 1 and 2 on Jan 1, 3 on Jan 2, all on one street
+        Spi::run(
+            "CREATE EXTENSION IF NOT EXISTS postgis;
+             CREATE TABLE ka_sales (id INT PRIMARY KEY, location geography(Point, 4326),
+                                    price NUMERIC, sold_on DATE);
+             INSERT INTO ka_sales VALUES
+               (1, 'SRID=4326;POINT(4.3517 50.8503)', 100, '2024-01-01'),
+               (2, 'SRID=4326;POINT(4.3520 50.8503)', 200, '2024-01-01'),
+               (3, 'SRID=4326;POINT(4.3523 50.8503)', 300, '2024-01-02');
+             SELECT pgft.set_time_index('ka_sales', 'sold_on', known_after => '1 day');
+             SELECT pgft.add_spatial_relationship('ka_sales', 'location', 'ka_sales', 'location', 500);
+             CREATE TABLE ka_cutoffs AS SELECT id, sold_on::timestamptz AS cutoff_time FROM ka_sales;
+             SELECT * FROM pgft.synthesize_features(
+                 project_name := 'ka', target_table := 'ka_sales', target_id := 'id',
+                 cutoff_times_table := 'ka_cutoffs', agg_primitives := ARRAY['count', 'mean'],
+                 trans_primitives := ARRAY[]::text[], max_depth := 1, output_name := 'ka_features');",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let f = |col: &str, id: i32| {
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT "{col}"::float8 FROM ka_features_train WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // every sale has its row: the delay is about what is known of the others
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM ka_features_train").unwrap(),
+            Some(3)
+        );
+        // 1 and 2 sold the same day: neither knows the other's price yet
+        assert_eq!(f("ka_sales_WITHIN_500m_COUNT", 1), Some(0.0));
+        assert_eq!(f("ka_sales_WITHIN_500m_COUNT", 2), Some(0.0));
+        // 3 sold the next day, when both were known
+        assert_eq!(f("ka_sales_WITHIN_500m_COUNT", 3), Some(2.0));
+        assert_eq!(f("ka_sales_WITHIN_500m_MEAN_price", 3), Some(150.0));
+        // listed with the delay
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT known_after FROM pgft.list_time_indexes() WHERE table_name = 'ka_sales'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("1 day")
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "known_after")]
+    fn test_negative_known_after_rejected() {
+        Spi::run(
+            "CREATE TABLE ka_neg (id INT PRIMARY KEY, at DATE);
+             SELECT pgft.set_time_index('ka_neg', 'at', known_after => '-1 day');",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "same_columns")]
+    fn test_same_columns_unknown_column_rejected() {
+        setup_geo();
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'scx', target_table := 'geo_orders', target_id := 'id',
+                output_name := 'scx', same_columns := ARRAY['nope'])",
+        )
+        .unwrap();
+    }
+
+    fn setup_fraud_log() {
+        Spi::run(
+            "CREATE TABLE fd_accounts (id INT PRIMARY KEY, opened_at TIMESTAMPTZ);
+             CREATE TABLE fd_devices (id TEXT PRIMARY KEY);
+             CREATE TABLE fd_events (id INT PRIMARY KEY, account_id INT REFERENCES fd_accounts(id),
+                                     device_id TEXT REFERENCES fd_devices(id), type TEXT,
+                                     amount NUMERIC, ts TIMESTAMPTZ);
+             INSERT INTO fd_accounts SELECT a, '2024-01-01' FROM generate_series(1, 4) a;
+             INSERT INTO fd_devices VALUES ('d1'), ('d2'), ('d3'), ('d4'), ('dX');
+             INSERT INTO fd_events
+               SELECT a * 100 + g, a, 'd' || a, 'purchase', 20 + (g % 5) * 5,
+                      '2024-03-01'::timestamptz + g * interval '1 day' + a * interval '1 hour'
+               FROM generate_series(1, 4) a, generate_series(1, 20) g;
+             INSERT INTO fd_events
+               SELECT 900 + a, a, 'dX', 'purchase', 30, '2024-03-25 10:00'::timestamptz + a * interval '1 minute'
+               FROM generate_series(2, 4) a;
+             INSERT INTO fd_events VALUES
+               (998, 1, 'd1', 'password_reset', NULL, '2024-03-26 02:50'),
+               (999, 1, 'dX', 'purchase', 900, '2024-03-26 03:00');
+             SELECT pgft.add_relationship('fd_accounts', 'id', 'fd_events', 'account_id');
+             SELECT pgft.add_relationship('fd_devices', 'id', 'fd_events', 'device_id');
+             SELECT pgft.set_time_index('fd_events', 'ts');
+             SELECT pgft.set_interesting_values('fd_events', 'type', ARRAY['password_reset']);
+             CREATE TABLE fd_cutoffs AS SELECT id, ts AS cutoff_time FROM fd_events;",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_fraud_event_log() {
+        setup_fraud_log();
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'fd_proj', target_table := 'fd_events', target_id := 'id',
+                cutoff_times_table := 'fd_cutoffs',
+                windows := ARRAY['1 hour', '30 days'],
+                agg_primitives := ARRAY['count', 'mean', 'std', 'num_unique'],
+                trans_primitives := ARRAY[]::text[],
+                max_depth := 2, output_name := 'fd_features',
+                parents := true, deviations := true, novelty_columns := ARRAY['device_id'])",
+        )
+        .unwrap();
+        let f = |col: &str, id: i32| {
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT "{col}"::float8 FROM fd_features_train WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // 1. far from the account's history: ~120 standard deviations above its mean of 30
+        let z = "amount_ZSCORE_fd_accounts_fd_events";
+        assert!(f(z, 999).unwrap() > 50.0, "{:?}", f(z, 999));
+        assert!(f("amount_PER_MEAN_fd_accounts_fd_events", 999).unwrap() > 25.0);
+        // ... while the account's ordinary purchases stay within 3
+        assert!(
+            Spi::get_one::<f64>(&format!(
+                r#"SELECT max(abs("{z}"))::float8 FROM fd_features_train WHERE id BETWEEN 101 AND 120"#
+            ))
+            .unwrap()
+            .unwrap()
+                < 3.0
+        );
+        // and it is the most anomalous event of the whole log
+        assert_eq!(
+            Spi::get_one::<i32>(&format!(
+                r#"SELECT id FROM fd_features_train ORDER BY "{z}" DESC NULLS LAST LIMIT 1"#
+            ))
+            .unwrap(),
+            Some(999)
+        );
+        // 2. first time this account uses this device; an ordinary purchase has 19 before it
+        let same = "fd_accounts_fd_events_COUNT_SAME_device_id";
+        assert_eq!(f(same, 999), Some(0.0));
+        assert_eq!(f(same, 120), Some(19.0));
+        // 3. the device is shared by 3 other accounts; an own device by none but this one
+        let shared = "fd_devices_fd_events_NUM_UNIQUE_account_id";
+        assert_eq!(f(shared, 999), Some(3.0));
+        assert_eq!(f(shared, 120), Some(1.0));
+        // 4. a password reset on the account within the hour before
+        let reset = "fd_accounts_fd_events_COUNT_WHERE_type_password_reset_1hour";
+        assert_eq!(f(reset, 999), Some(1.0));
+        assert_eq!(f(reset, 120), Some(0.0));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "need parents")]
+    fn test_novelty_needs_parents() {
+        setup_fraud_log();
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('nv_proj', 'fd_events', 'id',
+                novelty_columns := ARRAY['device_id'])",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "novelty_columns")]
+    fn test_novelty_unknown_column_rejected() {
+        setup_fraud_log();
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('nu_proj', 'fd_events', 'id', parents := true,
+                novelty_columns := ARRAY['nope'])",
+        )
+        .unwrap();
     }
 
     #[pg_test]

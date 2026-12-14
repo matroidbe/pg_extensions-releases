@@ -1,0 +1,22 @@
+{
+  "name": "pg-sheet-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite",
+    "test": "node e2e.mjs"
+  },
+  "dependencies": {
+    "@univerjs/preset-sheets-core": "1.6.3",
+    "@univerjs/presets": "1.6.3",
+    "react": "^19",
+    "react-dom": "^19",
+    "rxjs": "^7"
+  },
+  "devDependencies": {
+    "playwright-core": "^1",
+    "typescript": "^5",
+    "vite": "^7"
+  }
+}

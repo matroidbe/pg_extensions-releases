@@ -78,7 +78,8 @@ pub fn queue_solve_job(problem_name: &str, config: &SolveJobConfig) -> Result<i6
 
 /// Claim the next queued job (atomic operation using FOR UPDATE SKIP LOCKED)
 pub fn claim_next_job() -> Result<Option<SolveJob>, PgOrtoolsError> {
-    let pid = std::process::id();
+    // MyProcPid, not std::process::id(): the latter panics on wasm32-wasip1 (WASIX builds).
+    let pid = unsafe { pgrx::pg_sys::MyProcPid } as u32;
 
     let claim_sql = format!(
         "UPDATE pgortools.solve_jobs

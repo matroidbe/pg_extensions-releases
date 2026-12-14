@@ -5,13 +5,15 @@
 
 use pgrx::prelude::*;
 
+use crate::ident;
+
 /// Lock a cell for the current user.
 pub fn lock_cell_impl(
     sheet_name: &str,
     entity_id: pgrx::Uuid,
     col_name: &str,
 ) -> Result<bool, String> {
-    let lock_table = format!("pgsheet.\"_lock_{}\"", sheet_name);
+    let lock_table = ident::lock_table(sheet_name);
 
     // Check if already locked by someone else
     let existing_lock = match Spi::get_one_with_args::<String>(
@@ -66,7 +68,7 @@ pub fn unlock_cell_impl(
     col_name: &str,
     force: bool,
 ) -> Result<bool, String> {
-    let lock_table = format!("pgsheet.\"_lock_{}\"", sheet_name);
+    let lock_table = ident::lock_table(sheet_name);
 
     if force {
         Spi::run_with_args(
@@ -114,7 +116,7 @@ pub fn locked_cells_impl(
     >,
     String,
 > {
-    let lock_table = format!("pgsheet.\"_lock_{}\"", sheet_name);
+    let lock_table = ident::lock_table(sheet_name);
 
     let rows: Vec<(
         pgrx::Uuid,
@@ -145,7 +147,7 @@ pub fn locked_cells_impl(
 
 /// Expire locks older than a given interval (e.g., '30 minutes').
 pub fn expire_locks_impl(sheet_name: &str, older_than: &str) -> Result<i64, String> {
-    let lock_table = format!("pgsheet.\"_lock_{}\"", sheet_name);
+    let lock_table = ident::lock_table(sheet_name);
 
     let count = Spi::get_one::<i64>(&format!(
         r#"WITH deleted AS (

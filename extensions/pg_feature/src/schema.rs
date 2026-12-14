@@ -64,6 +64,10 @@ pub enum PgType {
     Time,
     Json,
     Array,
+    /// PostGIS `geometry`
+    Geometry,
+    /// PostGIS `geography`
+    Geography,
     Other,
 }
 
@@ -90,6 +94,8 @@ impl PgType {
             "time" | "timetz" => PgType::Time,
             "json" | "jsonb" => PgType::Json,
             "array" => PgType::Array,
+            "geometry" => PgType::Geometry,
+            "geography" => PgType::Geography,
             _ if base.starts_with("timestamp") => PgType::Timestamp,
             _ if base.starts_with("time ") => PgType::Time,
             _ if base.starts_with('_') || base.ends_with("[]") => PgType::Array,
@@ -112,6 +118,21 @@ pub fn parse_table_ref(table_name: &str) -> Result<TableRef, PgFeatureError> {
             table_name
         ))),
     }
+}
+
+/// Parse `table.column` or `schema.table.column`
+pub fn parse_column_ref(column_ref: &str) -> Result<(TableRef, String), PgFeatureError> {
+    let invalid = || {
+        PgFeatureError::InvalidParameter(format!(
+            "Invalid column '{}': expected 'table.column' or 'schema.table.column'",
+            column_ref
+        ))
+    };
+    let (table, column) = column_ref.rsplit_once('.').ok_or_else(invalid)?;
+    if column.is_empty() || table.is_empty() || table.matches('.').count() > 1 {
+        return Err(invalid());
+    }
+    Ok((parse_table_ref(table)?, column.to_string()))
 }
 
 /// Quote an identifier if it needs quoting
@@ -347,7 +368,7 @@ pub fn get_table_columns(table_ref: &TableRef) -> Result<Vec<ColumnInfo>, PgFeat
             r#"
             SELECT
                 column_name::text,
-                data_type::text,
+                CASE WHEN data_type = 'USER-DEFINED' THEN udt_name ELSE data_type END::text,
                 is_nullable::text,
                 ordinal_position
             FROM information_schema.columns
@@ -484,6 +505,14 @@ mod tests {
     }
 
     #[test]
+    fn test_pg_type_geo() {
+        // information_schema says USER-DEFINED; the udt_name is passed instead
+        assert_eq!(PgType::from_data_type("geometry"), PgType::Geometry);
+        assert_eq!(PgType::from_data_type("geography"), PgType::Geography);
+        assert_eq!(PgType::from_data_type("USER-DEFINED"), PgType::Other);
+    }
+
+    #[test]
     fn test_pg_type_not_fooled_by_substrings() {
         // "interval" and "point" contain "int"; neither is an integer
         assert_eq!(PgType::from_data_type("interval"), PgType::Other);
@@ -519,5 +548,22 @@ mod tests {
 
         let t2 = TableRef::new("My Schema", "User Table");
         assert_eq!(t2.sql_identifier(), "\"My Schema\".\"User Table\"");
+    }
+
+    #[test]
+    fn test_parse_column_ref() {
+        let (t, c) = parse_column_ref("orders.is_fraud").unwrap();
+        assert_eq!(
+            (t, c.as_str()),
+            (TableRef::new("public", "orders"), "is_fraud")
+        );
+        let (t, c) = parse_column_ref("sales.orders.amount").unwrap();
+        assert_eq!(
+            (t, c.as_str()),
+            (TableRef::new("sales", "orders"), "amount")
+        );
+        assert!(parse_column_ref("amount").is_err());
+        assert!(parse_column_ref("a.b.c.d").is_err());
+        assert!(parse_column_ref("orders.").is_err());
     }
 }

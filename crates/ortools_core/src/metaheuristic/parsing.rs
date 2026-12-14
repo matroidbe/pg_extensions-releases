@@ -133,11 +133,11 @@ pub fn format_result(
     };
 
     let mut values = serde_json::Map::new();
-    for i in 0..item_count {
+    for (i, &slot) in result.assignment.iter().enumerate().take(item_count) {
         for j in 0..slot_count {
             let var_name = format!("x_{}_{}", i, j);
             if var_names.contains(&var_name) {
-                let assigned = if result.assignment[i] == j { 1 } else { 0 };
+                let assigned = if slot == j { 1 } else { 0 };
                 values.insert(var_name, serde_json::Value::Number(assigned.into()));
             }
         }

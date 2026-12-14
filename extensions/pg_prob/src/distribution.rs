@@ -23,8 +23,97 @@ pub use prob_core::{DistParams, DistType};
 /// a complex custom binary format.
 #[derive(Debug, Clone, Serialize, Deserialize, PostgresType)]
 #[inoutfuncs]
+#[bikeshed_postgres_type_manually_impl_from_into_datum]
 #[serde(transparent)]
 pub struct Dist(pub prob_core::Dist);
+
+// The datum impls `#[derive(PostgresType)]` generates, with one change:
+// `type_oid` names the type with its schema. The derived one looks up the bare
+// name `dist`, which fails unless `pgprob` is on the search_path, and pgrx
+// needs the oid to build a `dist[]` (`correlate`). The schema is fixed by the
+// control file (`schema = pgprob`, `relocatable = false`). The varlena (CBOR)
+// format is unchanged.
+impl pgrx::datum::IntoDatum for Dist {
+    fn into_datum(self) -> Option<pg_sys::Datum> {
+        #[allow(deprecated)]
+        Some(unsafe { pgrx::datum::cbor_encode(&self) }.into())
+    }
+
+    fn type_oid() -> pg_sys::Oid {
+        pgrx::wrappers::regtypein("pgprob.dist")
+    }
+}
+
+unsafe impl pgrx::callconv::BoxRet for Dist {
+    unsafe fn box_into<'fcx>(
+        self,
+        fcinfo: &mut pgrx::callconv::FcInfo<'fcx>,
+    ) -> pgrx::datum::Datum<'fcx> {
+        match pgrx::datum::IntoDatum::into_datum(self) {
+            None => fcinfo.return_null(),
+            Some(datum) => unsafe { fcinfo.return_raw_datum(datum) },
+        }
+    }
+}
+
+impl pgrx::datum::FromDatum for Dist {
+    unsafe fn from_polymorphic_datum(
+        datum: pg_sys::Datum,
+        is_null: bool,
+        _typoid: pg_sys::Oid,
+    ) -> Option<Self> {
+        if is_null {
+            None
+        } else {
+            #[allow(deprecated)]
+            unsafe {
+                pgrx::datum::cbor_decode(datum.cast_mut_ptr())
+            }
+        }
+    }
+
+    unsafe fn from_datum_in_memory_context(
+        mut memory_context: pgrx::memcxt::PgMemoryContexts,
+        datum: pg_sys::Datum,
+        is_null: bool,
+        _typoid: pg_sys::Oid,
+    ) -> Option<Self> {
+        if is_null {
+            None
+        } else {
+            memory_context.switch_to(|_| unsafe {
+                // copy the varlena into this memory context
+                let varlena = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
+                <Self as pgrx::datum::FromDatum>::from_datum(varlena.into(), is_null)
+            })
+        }
+    }
+}
+
+unsafe impl pgrx::datum::UnboxDatum for Dist {
+    type As<'dat>
+        = Self
+    where
+        Self: 'dat;
+    unsafe fn unbox<'dat>(datum: pgrx::datum::Datum<'dat>) -> Self::As<'dat>
+    where
+        Self: 'dat,
+    {
+        unsafe {
+            <Self as pgrx::datum::FromDatum>::from_datum(datum.sans_lifetime(), false).unwrap()
+        }
+    }
+}
+
+unsafe impl<'fcx> pgrx::callconv::ArgAbi<'fcx> for Dist {
+    unsafe fn unbox_arg_unchecked(arg: pgrx::callconv::Arg<'_, 'fcx>) -> Self {
+        let index = arg.index();
+        unsafe {
+            arg.unbox_arg_using_from_datum()
+                .unwrap_or_else(|| panic!("argument {index} must not be null"))
+        }
+    }
+}
 
 impl Dist {
     /// Check if this distribution is a literal (certain value)

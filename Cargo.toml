@@ -90,3 +90,14 @@ codegen-units = 1
 pg_spi = { path = "crates/pg_spi" }
 pg_observability = { path = "crates/pg_observability" }
 pg_bgworker = { path = "crates/pg_bgworker" }
+
+# pgrx 0.16.1 with the 32-bit Datum fixes a wasm32 (WASIX) build needs: int8,
+# float8 and timestamps are by-reference there. Identity on 64-bit targets.
+[patch.crates-io]
+pgrx = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-pg-sys = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-macros = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-sql-entity-graph = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-bindgen = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-pg-config = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }
+pgrx-tests = { git = "https://github.com/matroidbe/pgrx", rev = "a88fe0b3866a727741334fc4712d76a4ef517573" }

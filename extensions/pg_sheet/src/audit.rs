@@ -1,117 +1,174 @@
-//! Audit trail for pg_sheet.
+//! The record of changes: see design/pg_sheet/governance.md.
 //!
-//! Every cell change is recorded in the per-sheet audit table.
-//! This module provides the query API.
+//! Triggers write `_cell_changes` and `_definition_changes`; this module reads
+//! them. Row-level security decides what the caller may see.
 
+use pgrx::datum::TimestampWithTimeZone as Time;
 use pgrx::prelude::*;
+use pgrx::spi::SpiTupleTable;
 
-/// Get the history of a specific cell.
-pub fn cell_history_impl(
-    sheet_name: &str,
-    entity_id: pgrx::Uuid,
-    col_name: &str,
-    limit: i32,
-) -> Result<
-    TableIterator<
-        'static,
-        (
-            name!(old_value, Option<String>),
-            name!(new_value, Option<String>),
-            name!(old_formula, Option<String>),
-            name!(new_formula, Option<String>),
-            name!(modified_by, Option<String>),
-            name!(modified_at, Option<pgrx::datum::TimestampWithTimeZone>),
-        ),
-    >,
+pub type CellChange = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Time>,
+    Option<String>,
+    Option<String>,
+);
+
+pub type SheetChange = (
+    pgrx::Uuid,
     String,
-> {
-    let audit_table = format!("pgsheet.\"_audit_{}\"", sheet_name);
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Time>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
-    let rows: Vec<(
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<pgrx::datum::TimestampWithTimeZone>,
-    )> = Spi::connect(|client| {
-        let mut results = Vec::new();
-        let query = format!(
-            r#"SELECT old_value, new_value, old_formula, new_formula, modified_by, modified_at
-               FROM {} WHERE entity_id = $1 AND col_name = $2
-               ORDER BY modified_at DESC LIMIT $3"#,
-            audit_table
-        );
-        let table = client.select(
-            &query,
-            None,
-            &[entity_id.into(), col_name.into(), limit.into()],
-        )?;
-        for row in table {
-            results.push((
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ));
-        }
-        Ok::<_, pgrx::spi::Error>(results)
+pub type DefinitionChange = (
+    String,
+    String,
+    String,
+    Option<pgrx::JsonB>,
+    Option<pgrx::JsonB>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Time,
+);
+
+pub type Notice = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Time,
+    Option<Time>,
+);
+
+fn rows<T>(
+    sql: &str,
+    args: &[pgrx::datum::DatumWithOid],
+    row: impl Fn(&pgrx::spi::SpiHeapTupleData) -> Result<T, pgrx::spi::Error>,
+) -> Result<Vec<T>, String> {
+    Spi::connect(|client| {
+        let table: SpiTupleTable = client.select(sql, None, args)?;
+        table.map(|r| row(&r)).collect::<Result<Vec<T>, _>>()
     })
-    .map_err(|e| e.to_string())?;
-
-    Ok(TableIterator::new(rows))
+    .map_err(|e| e.to_string())
 }
 
-/// Get recent changes across the entire sheet.
-pub fn sheet_changes_impl(
-    sheet_name: &str,
+/// The changes of one cell, newest first.
+pub fn cell_history(
+    sheet: &str,
+    entity_id: pgrx::Uuid,
+    column: &str,
     limit: i32,
-) -> Result<
-    TableIterator<
-        'static,
-        (
-            name!(entity_id, pgrx::Uuid),
-            name!(col_name, String),
-            name!(old_value, Option<String>),
-            name!(new_value, Option<String>),
-            name!(modified_by, Option<String>),
-            name!(modified_at, Option<pgrx::datum::TimestampWithTimeZone>),
-        ),
-    >,
-    String,
-> {
-    let audit_table = format!("pgsheet.\"_audit_{}\"", sheet_name);
+) -> Result<Vec<CellChange>, String> {
+    rows(
+        "SELECT old_value, new_value, old_formula, new_formula, app_user, changed_at, reason,
+                db_user
+         FROM pgsheet._cell_changes
+         WHERE sheet_name = $1 AND entity_id = $2 AND col_name = $3
+         ORDER BY id DESC LIMIT $4",
+        &[sheet.into(), entity_id.into(), column.into(), limit.into()],
+        |r| {
+            Ok((
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        },
+    )
+}
 
-    let rows: Vec<(
-        pgrx::Uuid,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<pgrx::datum::TimestampWithTimeZone>,
-    )> = Spi::connect(|client| {
-        let mut results = Vec::new();
-        let query = format!(
-            r#"SELECT entity_id, col_name, old_value, new_value, modified_by, modified_at
-               FROM {} ORDER BY modified_at DESC LIMIT $1"#,
-            audit_table
-        );
-        let table = client.select(&query, None, &[limit.into()])?;
-        for row in table {
-            results.push((
-                row.get(1)?.unwrap(),
-                row.get(2)?.unwrap_or_default(),
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-            ));
-        }
-        Ok::<_, pgrx::spi::Error>(results)
-    })
-    .map_err(|e| e.to_string())?;
+/// The changes of a sheet's cells, newest first.
+pub fn sheet_changes(sheet: &str, limit: i32) -> Result<Vec<SheetChange>, String> {
+    rows(
+        "SELECT entity_id, col_name, old_value, new_value, app_user, changed_at, old_formula,
+                new_formula, reason, db_user
+         FROM pgsheet._cell_changes WHERE sheet_name = $1
+         ORDER BY id DESC LIMIT $2",
+        &[sheet.into(), limit.into()],
+        |r| {
+            Ok((
+                r.get::<pgrx::Uuid>(1)?.expect("entity_id is NOT NULL"),
+                r.get(2)?.unwrap_or_default(),
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        },
+    )
+}
 
-    Ok(TableIterator::new(rows))
+/// The changes of a sheet's definition, newest first; with no sheet, those of
+/// named values.
+pub fn definition_changes(
+    sheet: Option<&str>,
+    limit: i32,
+) -> Result<Vec<DefinitionChange>, String> {
+    rows(
+        "SELECT object, object_name, action, old, new, reason, app_user, db_user, changed_at
+         FROM pgsheet._definition_changes
+         WHERE sheet_name IS NOT DISTINCT FROM $1
+         ORDER BY id DESC LIMIT $2",
+        &[sheet.into(), limit.into()],
+        |r| {
+            Ok((
+                r.get(1)?.unwrap_or_default(),
+                r.get(2)?.unwrap_or_default(),
+                r.get(3)?.unwrap_or_default(),
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get::<Time>(9)?.expect("changed_at is NOT NULL"),
+            ))
+        },
+    )
+}
+
+/// The notices of the roles the caller is a member of, newest first.
+pub fn notices(include_seen: bool) -> Result<Vec<Notice>, String> {
+    rows(
+        "SELECT id, sheet_name, owner::text, kind, message, caused_by, app_user, created_at,
+                seen_at
+         FROM pgsheet._notices WHERE $1 OR seen_at IS NULL
+         ORDER BY id DESC",
+        &[include_seen.into()],
+        |r| {
+            Ok((
+                r.get(1)?.unwrap_or_default(),
+                r.get(2)?.unwrap_or_default(),
+                r.get(3)?.unwrap_or_default(),
+                r.get(4)?.unwrap_or_default(),
+                r.get(5)?.unwrap_or_default(),
+                r.get(6)?,
+                r.get(7)?,
+                r.get::<Time>(8)?.expect("created_at is NOT NULL"),
+                r.get(9)?,
+            ))
+        },
+    )
 }

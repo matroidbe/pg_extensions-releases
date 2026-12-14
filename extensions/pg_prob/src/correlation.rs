@@ -5,8 +5,8 @@
 //! 2. Convert to uniform via Phi (normal CDF)
 //! 3. Map to target distributions via quantile matching
 
-use crate::distribution::Dist;
-use crate::sampling::{make_rng, sample_dist};
+use crate::distribution::{ok_or_pg, Dist};
+use crate::sampling::{make_rng, runs};
 use pgrx::prelude::*;
 use rand::prelude::*;
 use rand_distr::StandardNormal;
@@ -85,8 +85,8 @@ pub fn correlated_pair(
     let mut rng = make_rng(seed);
 
     // Step 1: Generate n independent samples from each distribution and sort them
-    let mut samples1: Vec<f64> = (0..n).map(|_| sample_dist(&dist1, &mut *rng)).collect();
-    let mut samples2: Vec<f64> = (0..n).map(|_| sample_dist(&dist2, &mut *rng)).collect();
+    let mut samples1: Vec<f64> = runs(&dist1, n, &mut *rng);
+    let mut samples2: Vec<f64> = runs(&dist2, n, &mut *rng);
     samples1.sort_by(|a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     samples2.sort_by(|a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -161,7 +161,7 @@ pub fn correlated_sample(
     // Step 2: Generate independent samples from each distribution, sort them
     let mut sorted_samples: Vec<Vec<f64>> = Vec::with_capacity(k);
     for dist in &dists {
-        let mut s: Vec<f64> = (0..n).map(|_| sample_dist(dist, &mut *rng)).collect();
+        let mut s: Vec<f64> = runs(dist, n, &mut *rng);
         s.sort_by(|a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         sorted_samples.push(s);
     }
@@ -200,6 +200,37 @@ pub fn correlated_sample(
 // =============================================================================
 // Tests
 // =============================================================================
+
+// =============================================================================
+// correlate / joint_samples — correlation that arithmetic carries
+// =============================================================================
+
+/// The inputs `dists` as the correlated group `id` (a Gaussian copula).
+///
+/// Element i keeps the distribution of `dists[i]`; `correlations` is the k×k
+/// correlation of the underlying normals (flat row-major or 2-D). Arithmetic on
+/// the elements carries the correlation into totals and probabilities.
+#[pg_extern(immutable, parallel_safe)]
+pub fn correlate(id: &str, dists: Vec<Dist>, correlations: Vec<f64>) -> Vec<Dist> {
+    let inner = dists.into_iter().map(|d| d.0).collect();
+    ok_or_pg(prob_core::copula::correlate(id, inner, &correlations))
+        .into_iter()
+        .map(Dist)
+        .collect()
+}
+
+/// n runs of several distributions drawn together: one row per run, one value
+/// per distribution. Shared inputs and correlated groups are drawn once per run.
+#[pg_extern(volatile, parallel_safe)]
+pub fn joint_samples(
+    dists: Vec<Dist>,
+    n: default!(i32, 1000),
+    seed: default!(Option<i64>, "NULL"),
+) -> TableIterator<'static, (name!(sample_idx, i32), name!(values, Vec<f64>))> {
+    let inner: Vec<_> = dists.into_iter().map(|d| d.0).collect();
+    let runs = ok_or_pg(prob_core::sample::samples_joint(&inner, n, seed));
+    TableIterator::new(runs.into_iter().enumerate().map(|(i, v)| (i as i32, v)))
+}
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
@@ -299,5 +330,93 @@ mod tests {
         assert!((l[0] - 1.0).abs() < 1e-10); // L[0,0] = 1
         assert!((l[2] - 0.5).abs() < 1e-10); // L[1,0] = 0.5
         assert!((l[3] - (0.75_f64).sqrt()).abs() < 1e-10); // L[1,1] = sqrt(0.75)
+    }
+
+    #[pg_test]
+    fn test_correlate_carries_correlation_into_arithmetic() -> Result<(), spi::Error> {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        let row = Spi::get_two::<f64, f64>(
+            "WITH g AS (SELECT pgprob.correlate('demand',
+                 ARRAY[pgprob.normal(100, 10), pgprob.normal(200, 20)],
+                 ARRAY[[1, 0.8], [0.8, 1]]::float8[]) AS c)
+             SELECT pgprob.correlation(c[1], c[2], 40000, 1),
+                    pgprob.stddev(c[1] + c[2], 40000, 1)
+             FROM g",
+        )?;
+        let (cor, sd) = (row.0.unwrap(), row.1.unwrap());
+        assert!((cor - 0.8).abs() < 0.02, "correlation {cor}");
+        assert!((sd - 28.64).abs() < 0.5, "sd {sd}");
+        Ok(())
+    }
+
+    #[pg_test]
+    fn test_correlate_keeps_marginals() -> Result<(), spi::Error> {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        let mean = Spi::get_one::<f64>(
+            "WITH g AS (SELECT pgprob.correlate('g',
+                 ARRAY[pgprob.pert(0, 2, 10), pgprob.uniform(0, 1)],
+                 ARRAY[1, -0.5, -0.5, 1]) AS c)
+             SELECT pgprob.mean(c[1], 40000, 2) FROM g",
+        )?
+        .unwrap();
+        assert!((mean - 3.0).abs() < 0.05, "mean {mean}");
+        Ok(())
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "positive definite")]
+    fn test_correlate_rejects_a_perfect_correlation() {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        Spi::run(
+            "SELECT pgprob.correlate('g', ARRAY[pgprob.normal(0, 1), pgprob.normal(0, 1)],
+                                     ARRAY[1, 1, 1, 1])",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "defined twice")]
+    fn test_one_group_with_two_matrices_is_an_error() {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        Spi::run(
+            "SELECT pgprob.sample(a[1] + b[1], 1)
+             FROM (SELECT pgprob.correlate('g', ARRAY[pgprob.normal(0, 1), pgprob.normal(0, 1)],
+                                           ARRAY[1, 0.5, 0.5, 1]) AS a,
+                          pgprob.correlate('g', ARRAY[pgprob.normal(0, 1), pgprob.normal(0, 1)],
+                                           ARRAY[1, 0.1, 0.1, 1]) AS b) s",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_joint_samples_one_row_per_run() -> Result<(), spi::Error> {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        // b = 2a in every run: x is shared by both
+        let bad = Spi::get_one::<i64>(
+            "WITH v AS (SELECT pgprob.shared('x', pgprob.normal(0, 1)) AS x)
+             SELECT count(*) FILTER (WHERE values[2] <> 2 * values[1])
+             FROM v, pgprob.joint_samples(ARRAY[x, x * 2], 200, 3)",
+        )?
+        .unwrap();
+        assert_eq!(bad, 0);
+        let rows = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pgprob.joint_samples(ARRAY[pgprob.normal(0, 1)], 50, 3)",
+        )?
+        .unwrap();
+        assert_eq!(rows, 50);
+        Ok(())
+    }
+
+    // pgrx looked the type up by its bare name to build a dist[], which failed
+    // unless pgprob was on the search_path
+    #[pg_test]
+    fn test_correlate_without_search_path() -> Result<(), spi::Error> {
+        Spi::run("SET LOCAL search_path TO public")?;
+        let n = Spi::get_one::<i32>(
+            "SELECT cardinality(pgprob.correlate('g',
+                 ARRAY[pgprob.normal(0, 1), pgprob.normal(0, 1)], ARRAY[1, 0.5, 0.5, 1]))",
+        )?;
+        assert_eq!(n, Some(2));
+        Ok(())
     }
 }

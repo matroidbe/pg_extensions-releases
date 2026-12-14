@@ -59,6 +59,15 @@ pub enum DistType {
     IfAbove,
     IfBelow,
     IfThen,
+
+    // n-ary sum of `Terms`; `Min` and `Max` also take `Terms`
+    Sum,
+
+    // One draw per run, wherever it appears: `Shared`
+    Shared,
+
+    // Element `index` of a correlated group (Gaussian copula): `Correlated`
+    Correlated,
 }
 
 /// Parameters for distributions and operations
@@ -123,6 +132,21 @@ pub enum DistParams {
         probability: f64,
         then_dist: Box<Dist>,
         else_dist: Box<Dist>,
+    },
+
+    /// Terms of an n-ary `Sum`, `Min` or `Max`
+    Terms { terms: Vec<Dist> },
+
+    /// The input `id`, drawn once per run
+    Shared { id: String, dist: Box<Dist> },
+
+    /// Element `index` of the correlated group `group`: `corr` is the group's
+    /// k×k correlation matrix (row-major), `marginal` a parametric distribution
+    Correlated {
+        group: String,
+        index: usize,
+        corr: Vec<f64>,
+        marginal: Box<Dist>,
     },
 }
 

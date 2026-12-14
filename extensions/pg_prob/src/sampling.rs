@@ -18,8 +18,21 @@ use rand::RngCore;
 pub(crate) use prob_core::sample::make_rng;
 
 /// Sample one value from a wrapped distribution (crate-internal shim)
+#[cfg(any(test, feature = "pg_test"))]
 pub(crate) fn sample_dist(dist: &Dist, rng: &mut dyn RngCore) -> f64 {
     prob_core::sample::sample_dist(&dist.0, rng)
+}
+
+/// n runs of a wrapped distribution
+pub(crate) fn runs(dist: &Dist, n: usize, rng: &mut dyn RngCore) -> Vec<f64> {
+    let mut sampler = prob_core::sample::Sampler::new(&dist.0);
+    (0..n).map(|_| sampler.draw(rng)).collect()
+}
+
+/// Raise the error of a malformed correlated group (the infallible sampling
+/// functions would otherwise draw NaN)
+fn check(dist: &Dist) {
+    ok_or_pg(prob_core::sample::Sampler::try_new(&dist.0).map(|_| ()));
 }
 
 // =============================================================================
@@ -29,6 +42,7 @@ pub(crate) fn sample_dist(dist: &Dist, rng: &mut dyn RngCore) -> f64 {
 /// Sample a single value from a distribution
 #[pg_extern(volatile, parallel_safe)]
 pub fn sample(dist: Dist, seed: default!(Option<i64>, "NULL")) -> f64 {
+    check(&dist);
     prob_core::sample::sample(&dist.0, seed)
 }
 
@@ -39,6 +53,7 @@ pub fn sample(dist: Dist, seed: default!(Option<i64>, "NULL")) -> f64 {
 /// Sample multiple values from a distribution
 #[pg_extern(volatile, parallel_safe)]
 pub fn samples(dist: Dist, n: i32, seed: default!(Option<i64>, "NULL")) -> Vec<f64> {
+    check(&dist);
     prob_core::sample::samples(&dist.0, n, seed)
 }
 
@@ -103,6 +118,7 @@ pub fn prob_between(
 /// Get the mean of a distribution via sampling
 #[pg_extern(volatile, parallel_safe)]
 pub fn mean(dist: Dist, n: default!(i32, 10000), seed: default!(Option<i64>, "NULL")) -> f64 {
+    check(&dist);
     prob_core::sample::mean(&dist.0, n, seed)
 }
 
@@ -133,12 +149,8 @@ pub fn stddev(dist: Dist, n: default!(i32, 10000), seed: default!(Option<i64>, "
     ok_or_pg(prob_core::sample::stddev(&dist.0, n, seed))
 }
 
-/// Compute the covariance between two distributions via paired Monte Carlo sampling.
-///
-/// DEPRECATED: This function samples each distribution independently, so it always
-/// returns near-zero for any pair of distributions. Use `fit_correlation(x, y)` on
-/// table data to discover real correlations, or use `correlated_pair()` /
-/// `correlated_sample()` for correlated sampling.
+/// Covariance of two distributions, drawn in the same runs: a shared input or a
+/// correlated group used by both is one draw per run. Undefined runs are left out.
 #[pg_extern(volatile, parallel_safe)]
 pub fn covariance(
     dist1: Dist,
@@ -146,20 +158,11 @@ pub fn covariance(
     n: default!(i32, 10000),
     seed: default!(Option<i64>, "NULL"),
 ) -> f64 {
-    pgrx::warning!(
-        "covariance(dist, dist) samples independently and always returns near-zero. \
-         Use fit_correlation(x, y) on table data instead."
-    );
-
     ok_or_pg(prob_core::sample::covariance(&dist1.0, &dist2.0, n, seed))
 }
 
-/// Compute the Pearson correlation between two distributions via paired Monte Carlo sampling.
-///
-/// DEPRECATED: This function samples each distribution independently, so it always
-/// returns near-zero for any pair of distributions. Use `fit_correlation(x, y)` on
-/// table data to discover real correlations, or use `correlated_pair()` /
-/// `correlated_sample()` for correlated sampling.
+/// Pearson correlation of two distributions, drawn in the same runs (see
+/// `covariance`). 0 when either is constant.
 #[pg_extern(volatile, parallel_safe)]
 pub fn correlation(
     dist1: Dist,
@@ -167,11 +170,6 @@ pub fn correlation(
     n: default!(i32, 10000),
     seed: default!(Option<i64>, "NULL"),
 ) -> f64 {
-    pgrx::warning!(
-        "correlation(dist, dist) samples independently and always returns near-zero. \
-         Use fit_correlation(x, y) on table data instead."
-    );
-
     ok_or_pg(prob_core::sample::correlation(&dist1.0, &dist2.0, n, seed))
 }
 
@@ -258,7 +256,8 @@ mod tests {
                AND p.proname IN ('sample', 'samples', 'summarize', 'prob_below',
                                  'prob_above', 'prob_between', 'mean', 'percentile',
                                  'variance', 'stddev', 'covariance', 'correlation',
-                                 'correlated_pair', 'correlated_sample', 'simulate')
+                                 'correlated_pair', 'correlated_sample', 'simulate',
+                                 'joint_samples')
                AND p.provolatile <> 'v'",
         )
         .unwrap();
@@ -296,6 +295,39 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(distinct, 1);
+    }
+
+    #[pg_test]
+    fn test_covariance_sees_shared_inputs() {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        // x shared: cov(x, x + y) = var(x) = 100
+        let cov = Spi::get_one::<f64>(
+            "WITH v AS (SELECT pgprob.shared('x', pgprob.normal(0, 10)) AS x)
+             SELECT pgprob.covariance(x, x + pgprob.normal(0, 5), 50000, 5) FROM v",
+        )
+        .unwrap()
+        .unwrap();
+        assert!((cov - 100.0).abs() < 4.0, "covariance was {cov}");
+    }
+
+    #[pg_test]
+    fn test_summarize_counts_undefined_draws() {
+        Spi::run("SET LOCAL search_path TO pgprob, public").unwrap();
+        let s = Spi::get_one::<pgrx::JsonB>(
+            "SELECT pgprob.summarize(pgprob.normal(10, 1) / pgprob.uniform(-1, 1), 1000, 1)",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.0["nan"].as_u64(), Some(0));
+        let s = Spi::get_one::<pgrx::JsonB>(
+            "SELECT pgprob.summarize(pgprob.if_then(0.5, pgprob.dist_sqrt(pgprob.uniform(-2, -1)),
+                                                    pgprob.normal(10, 1)), 4000, 1)",
+        )
+        .unwrap()
+        .unwrap();
+        let nan = s.0["nan"].as_u64().unwrap();
+        assert!((1800..2200).contains(&nan), "nan {nan}");
+        assert!((s.0["p50"].as_f64().unwrap() - 10.0).abs() < 0.2, "{}", s.0);
     }
 
     #[pg_test]

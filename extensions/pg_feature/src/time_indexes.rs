@@ -17,8 +17,20 @@ fn escape_literal(s: &str) -> String {
 pub(crate) fn set_time_index_impl(
     table_name: &str,
     time_column: &str,
+    known_after: Option<pgrx::datum::Interval>,
 ) -> Result<i64, PgFeatureError> {
     let table_ref = parse_table_ref(table_name)?;
+
+    if let Some(delay) = known_after {
+        let negative =
+            Spi::get_one_with_args::<bool>("SELECT $1::interval < interval '0'", &[delay.into()])?
+                .unwrap_or(false);
+        if negative {
+            return Err(PgFeatureError::InvalidParameter(
+                "known_after must not be negative".to_string(),
+            ));
+        }
+    }
 
     // First verify the column exists and is a timestamp/date type
     let data_type = Spi::get_one_with_args::<String>(
@@ -62,16 +74,18 @@ pub(crate) fn set_time_index_impl(
     // Insert or update the time index using Spi::get_one_with_args
     let id = Spi::get_one_with_args::<i64>(
         r#"
-        INSERT INTO pgft.time_indexes (schema_name, table_name, time_column)
-        VALUES ($1, $2, $3)
+        INSERT INTO pgft.time_indexes (schema_name, table_name, time_column, known_after)
+        VALUES ($1, $2, $3, $4)
         ON CONFLICT (schema_name, table_name)
-        DO UPDATE SET time_column = EXCLUDED.time_column, created_at = NOW()
+        DO UPDATE SET time_column = EXCLUDED.time_column, known_after = EXCLUDED.known_after,
+                      created_at = NOW()
         RETURNING id
         "#,
         &[
             table_ref.schema.into(),
             table_ref.name.into(),
             time_column.into(),
+            known_after.into(),
         ],
     )
     .map_err(|e| PgFeatureError::SqlError(e.to_string()))?
@@ -81,11 +95,13 @@ pub(crate) fn set_time_index_impl(
 }
 
 /// List all registered time indexes
-pub(crate) fn list_time_indexes_impl() -> Result<Vec<(i64, String, String, String)>, PgFeatureError>
-{
+type TimeIndexRow = (i64, String, String, String, Option<String>);
+
+pub(crate) fn list_time_indexes_impl() -> Result<Vec<TimeIndexRow>, PgFeatureError> {
     let indexes = Spi::connect(|client| {
         let result = client.select(
-            "SELECT id, schema_name, table_name, time_column FROM pgft.time_indexes ORDER BY id",
+            "SELECT id, schema_name, table_name, time_column, known_after::text
+             FROM pgft.time_indexes ORDER BY id",
             None,
             &[],
         )?;
@@ -96,7 +112,8 @@ pub(crate) fn list_time_indexes_impl() -> Result<Vec<(i64, String, String, Strin
             let schema_name: String = row.get(2)?.unwrap_or_default();
             let table_name: String = row.get(3)?.unwrap_or_default();
             let time_column: String = row.get(4)?.unwrap_or_default();
-            indexes.push((id, schema_name, table_name, time_column));
+            let known_after: Option<String> = row.get(5)?;
+            indexes.push((id, schema_name, table_name, time_column, known_after));
         }
         Ok::<_, pgrx::spi::Error>(indexes)
     })?;
@@ -172,12 +189,14 @@ pub(crate) fn discover_time_indexes_impl(schema_name: &str) -> Result<i32, PgFea
     Ok(discovered.unwrap_or(0) as i32)
 }
 
-/// Get the time index column for a table, if registered
-pub(crate) fn get_time_index(table_ref: &TableRef) -> Result<Option<String>, PgFeatureError> {
+/// A table's time column and, when set, its `known_after` delay as interval text
+pub(crate) fn get_time_index(
+    table_ref: &TableRef,
+) -> Result<Option<(String, Option<String>)>, PgFeatureError> {
     let time_column = Spi::connect(|client| {
         let sql = format!(
             r#"
-            SELECT time_column
+            SELECT time_column, known_after::text
             FROM pgft.time_indexes
             WHERE schema_name = '{}' AND table_name = '{}'
             "#,
@@ -187,7 +206,10 @@ pub(crate) fn get_time_index(table_ref: &TableRef) -> Result<Option<String>, PgF
         let mut result = client.select(&sql, None, &[])?;
 
         if let Some(row) = result.next() {
-            Ok::<_, pgrx::spi::Error>(row.get::<String>(1)?)
+            Ok::<_, pgrx::spi::Error>(
+                row.get::<String>(1)?
+                    .map(|tc| (tc, row.get::<String>(2).ok().flatten())),
+            )
         } else {
             Ok::<_, pgrx::spi::Error>(None)
         }

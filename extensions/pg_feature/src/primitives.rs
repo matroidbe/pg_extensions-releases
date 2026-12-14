@@ -109,8 +109,11 @@ const ANY: &[PgType] = &[
     PgType::Time,
     PgType::Json,
     PgType::Array,
+    PgType::Geometry,
+    PgType::Geography,
     PgType::Other,
 ];
+const GEO: &[PgType] = &[PgType::Geometry, PgType::Geography];
 
 /// Seconds in an interval expression
 fn epoch(interval: &str) -> String {
@@ -389,8 +392,72 @@ static TRANSFORMS: &[Prim] = &[
     &IsNull,
 ];
 
+// =============================================================================
+// Geographic Primitives
+// =============================================================================
+//
+// Not selectable through agg/trans primitives: geographic features are made
+// from geo columns and spatial relationships. `SqlCtx::column` holds the two
+// geography expressions, `a, b`; for `speed`, `SqlCtx::time` holds the
+// seconds between the two rows.
+
+primitive!(GeoDistance, "distance", "Meters between two geo values", agg: false,
+    input: Input::Column, types: GEO, time: false,
+    out: |_t| PgType::Numeric,
+    sql: |c| format!("ST_Distance({})", c.column));
+
+primitive!(NearestDistance, "nearest_distance", "Meters to the nearest row of the other table", agg: true,
+    input: Input::Column, types: GEO, time: false,
+    out: |_t| PgType::Numeric,
+    sql: |c| format!("ST_Distance({})", c.column));
+
+primitive!(Speed, "speed", "Meters from the previous row over the seconds since it", agg: false,
+    input: Input::Column, types: GEO, time: true,
+    out: |_t| PgType::Numeric,
+    sql: |c| format!("ST_Distance({}) / NULLIF({}, 0)", c.column, c.time()));
+
+/// Geographic primitives, for `list_primitives` and the catalog
+pub static GEO_PRIMITIVES: &[Prim] = &[&GeoDistance, &NearestDistance, &Speed];
+
+/// The geographic primitive called `name`
+pub fn geo_primitive(name: &str) -> Prim {
+    GEO_PRIMITIVES
+        .iter()
+        .copied()
+        .find(|p| p.name() == name)
+        .expect("a registered geographic primitive")
+}
+
 /// Outer primitives allowed when stacking at depth 2
+/// Aggregations used when `agg_primitives` is NULL and the
+/// `pg_feature.default_agg_primitives` GUC is unset. The time ones apply only
+/// to children with a time index: recency and tenure, the strongest signals
+/// for churn or repeat purchase, which counts and sums do not capture.
+pub const DEFAULT_AGG_PRIMITIVES: &[&str] = &[
+    "count",
+    "sum",
+    "mean",
+    "max",
+    "min",
+    "time_since_last",
+    "time_since_first",
+];
+
 pub const STACKABLE_OUTER: &[&str] = &["sum", "mean", "std", "median", "min", "max"];
+
+/// Aggregations that may sit over a transform of a child column
+pub const STACKABLE_OVER_TRANSFORM: &[&str] = &[
+    "mean",
+    "median",
+    "std",
+    "min",
+    "max",
+    "mode",
+    "num_unique",
+    "percent_true",
+    "any",
+    "all",
+];
 
 /// Get all available aggregation primitives
 pub fn all_aggregation_primitives() -> &'static [Prim] {
@@ -598,5 +665,20 @@ mod tests {
             assert!(is_applicable(p, PgType::Numeric), "{name}");
             assert!(!p.needs_time_index(), "{name}");
         }
+    }
+
+    #[test]
+    fn test_default_aggregations_include_recency_and_tenure() {
+        let names: Vec<String> = DEFAULT_AGG_PRIMITIVES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // every default is a known aggregation
+        assert_eq!(
+            get_primitives_by_name(&names, true).unwrap().len(),
+            names.len()
+        );
+        assert!(names.iter().any(|n| n == "time_since_last"));
+        assert!(names.iter().any(|n| n == "time_since_first"));
     }
 }

@@ -148,20 +148,41 @@ pub fn exit_for_restart() -> ! {
 /// A signal sent while `f` runs stays pending and is handled on this thread
 /// when the mask is restored, including when `f` unwinds. Wrap a worker's unit
 /// of work (one job, one tick), or the construction of a long-lived runtime.
+#[cfg(not(target_os = "wasi"))]
+use libc as sig;
+
+/// WASIX: `libc` declares neither `pthread_sigmask` nor `SIG_*` for wasi, but
+/// wasix-libc (the embedding PostgreSQL's libc) provides them. The mask buffer is
+/// deliberately oversized so a `sigset_t` size difference cannot corrupt memory.
+#[cfg(target_os = "wasi")]
+mod sig {
+    pub use std::ffi::c_int;
+    pub const SIG_BLOCK: c_int = 0;
+    pub const SIG_SETMASK: c_int = 2;
+    #[allow(non_camel_case_types)]
+    #[repr(C, align(8))]
+    #[derive(Clone, Copy)]
+    pub struct sigset_t([u8; 128]);
+    extern "C" {
+        pub fn pthread_sigmask(how: c_int, set: *const sigset_t, old: *mut sigset_t) -> c_int;
+        pub fn sigfillset(set: *mut sigset_t) -> c_int;
+    }
+}
+
 pub fn with_signals_blocked<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(libc::sigset_t);
+    struct Restore(sig::sigset_t);
     impl Drop for Restore {
         fn drop(&mut self) {
             // SAFETY: restores the mask saved below, on the same thread.
-            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            unsafe { sig::pthread_sigmask(sig::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
         }
     }
     // SAFETY: changes only this thread's own signal mask.
     let _restore = unsafe {
-        let mut all: libc::sigset_t = std::mem::zeroed();
-        let mut old: libc::sigset_t = std::mem::zeroed();
-        libc::sigfillset(&mut all);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &all, &mut old);
+        let mut all: sig::sigset_t = std::mem::zeroed();
+        let mut old: sig::sigset_t = std::mem::zeroed();
+        sig::sigfillset(&mut all);
+        sig::pthread_sigmask(sig::SIG_BLOCK, &all, &mut old);
         Restore(old)
     };
     f()

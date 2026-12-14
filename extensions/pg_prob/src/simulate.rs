@@ -6,7 +6,7 @@
 
 use crate::correlation::{cholesky, norm_cdf};
 use crate::distribution::{lognormal, normal, uniform, Dist};
-use crate::sampling::{make_rng, sample_dist};
+use crate::sampling::{make_rng, runs};
 use pgrx::prelude::*;
 use rand::prelude::*;
 use rand_distr::StandardNormal;
@@ -407,7 +407,7 @@ pub fn simulate(
     // Pre-generate sorted samples from each distribution
     let mut sorted_samples: Vec<Vec<f64>> = Vec::with_capacity(k);
     for dist in &dists {
-        let mut s: Vec<f64> = (0..n).map(|_| sample_dist(dist, &mut *rng)).collect();
+        let mut s: Vec<f64> = runs(dist, n, &mut *rng);
         s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         sorted_samples.push(s);
     }

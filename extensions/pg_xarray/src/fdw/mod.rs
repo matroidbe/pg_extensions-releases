@@ -57,7 +57,13 @@ pub extern "C" fn pg_finfo_pgx_fdw_handler_wrapper() -> &'static pg_sys::Pg_finf
 /// than parsing `fcinfo` args here.
 #[no_mangle]
 #[pg_guard]
-pub unsafe extern "C-unwind" fn pgx_fdw_validator_wrapper(_fcinfo: pg_sys::FunctionCallInfo) {}
+pub unsafe extern "C-unwind" fn pgx_fdw_validator_wrapper(
+    _fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    // PostgreSQL calls every C SQL function as PGFunction: Datum (*)(FunctionCallInfo).
+    // Returning () was UB natively and traps on wasm ("indirect call type mismatch").
+    pg_sys::Datum::from(0)
+}
 
 #[no_mangle]
 pub extern "C" fn pg_finfo_pgx_fdw_validator_wrapper() -> &'static pg_sys::Pg_finfo_record {

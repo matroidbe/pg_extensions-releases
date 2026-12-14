@@ -63,7 +63,7 @@ Self-contained tools — no dependencies on other pg_extensions, useful in any c
 
 ### Prerequisites
 
-- PostgreSQL 18 (the default target). For 14–17, build with
+- PostgreSQL 18 (the default target; pg_sheet and pg_feature need it). For 14–17, build with
   `--no-default-features --features pgNN` plus the crate's other default
   features (pg_ortools: `--features "pgNN cpsat"`), or let `pgx install` do it
 - Rust toolchain ([rustup](https://rustup.rs/))

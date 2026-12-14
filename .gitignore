@@ -37,3 +37,7 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+
+# Sheet app web page
+node_modules/
+crates/sheet_app/web/dist/

@@ -2,14 +2,52 @@
 
 Probabilistic data types for Monte Carlo simulation in PostgreSQL. The `dist` type represents uncertain values that propagate uncertainty through arithmetic operations.
 
+## One quantity, one draw
+
+Every place a distribution is written is drawn on its own. When the same
+quantity appears twice in a model, wrap it in `shared(id, dist)`, or each use
+is a different draw and the spread comes out wrong:
+
+```sql
+SET search_path TO pgprob, public;
+
+-- profit = units * price - units * cost, a thin margin on uncertain volume
+-- units written twice: two independent draws per run
+SELECT stddev(normal(1000, 200) * normal(10.5, 0.1) - normal(1000, 200) * normal(10, 0.1));
+-- ≈ 2900 (wrong)
+
+-- one draw per run, wherever it appears
+WITH m AS (SELECT shared('units', normal(1000, 200)) AS units)
+SELECT stddev(units * normal(10.5, 0.1) - units * normal(10, 0.1)) FROM m;
+-- ≈ 180
+```
+
+`inputs(dist)` lists what a model is made of. `draws > 1` marks an input
+written more than once without `shared`: fine for distinct things with the same
+parameters (two identical machines), wrong for one quantity used twice.
+
+```sql
+SELECT kind, params, shared_id, uses, draws
+FROM inputs(normal(1000, 200) * normal(10.5, 0.1) - normal(1000, 200) * normal(10, 0.1));
+--   kind  |             params             | shared_id | uses | draws
+-- --------+--------------------------------+-----------+------+-------
+--  normal | {"mu": 1000.0, "sigma": 200.0} |           |    2 |     2   <- written twice
+--  normal | {"mu": 10.0, "sigma": 0.1}     |           |    1 |     1
+--  normal | {"mu": 10.5, "sigma": 0.1}     |           |    1 |     1
+```
+
+Inputs that are different but move together: `correlate` (see Correlated Inputs).
+
 ## Schema
 
-`pgprob`
+`pgprob`. The operators (`+`, `-`, `*`, `/` on `dist`) live there too, so put
+it on the search path to use them: `SET search_path TO pgprob, public`. The
+examples below that use operators assume it.
 
 ## Custom Types
 
 - `dist` - Distribution type supporting literals, parametric distributions, and computed distributions.
-- `DistAvgState` - Internal aggregate state for AVG(dist).
+- `DistAvgState` - Former aggregate state for AVG(dist); unused since 0.4.0.
 - `FitState` - Internal aggregate state for distribution fitting.
 
 ## SQL API
@@ -255,7 +293,12 @@ SELECT pgprob.summarize(price * quantity, 10000);
 - `n INTEGER DEFAULT 10000` - Number of samples
 - `seed BIGINT DEFAULT NULL` - Optional random seed
 
-**Returns:** `JSONB` - Statistics including mean, std, min, max, p5, p10, p25, p50, p75, p90, p95
+**Returns:** `JSONB` - Statistics including mean, std, min, max, p5, p10, p25, p50, p75, p90, p95, `n` (runs) and `nan` (undefined runs)
+
+A run is undefined (NaN) after `x / 0`, `dist_sqrt` of a negative or `dist_ln`
+of a non-positive value. Every statistic (`summarize`, `mean`, `percentile`,
+`variance`, `stddev`, `prob_*`, `covariance`, `correlation`) leaves those runs
+out; `summarize` reports how many there were.
 
 #### mean
 
@@ -307,14 +350,14 @@ SELECT pgprob.stddev(pgprob.normal(0, 10), 50000);
 
 #### covariance
 
-Get the covariance between two distributions via paired sampling.
+Get the covariance between two distributions. Both are drawn in the same runs,
+so a `shared` input or a `correlate` group they have in common is one draw per
+run, and the covariance shows the dependence the model contains. Unrelated
+inputs give about 0.
 
 ```sql
-SELECT pgprob.covariance(
-    pgprob.normal(100, 10),
-    pgprob.normal(50, 5),
-    50000
-);
+WITH v AS (SELECT pgprob.shared('x', pgprob.normal(0, 10)) AS x)
+SELECT pgprob.covariance(x, x + pgprob.normal(0, 5), 50000) FROM v;  -- ≈ 100 = var(x)
 ```
 
 **Parameters:**
@@ -327,14 +370,14 @@ SELECT pgprob.covariance(
 
 #### correlation
 
-Get the Pearson correlation between two distributions via paired sampling.
+Get the Pearson correlation between two distributions, drawn in the same runs
+(see `covariance`). 0 when either is constant.
 
 ```sql
-SELECT pgprob.correlation(
-    pgprob.normal(100, 10),
-    pgprob.normal(50, 5),
-    50000
-);
+WITH g AS (SELECT pgprob.correlate('demand',
+             ARRAY[pgprob.normal(100, 10), pgprob.normal(50, 5)],
+             ARRAY[[1, 0.8], [0.8, 1]]::float8[]) AS c)
+SELECT pgprob.correlation(c[1], c[2], 50000) FROM g;   -- ≈ 0.8
 ```
 
 **Parameters:**
@@ -447,7 +490,63 @@ SELECT pgprob.nvl(nullable_forecast, pgprob.normal(20000, 10000));
 
 **Returns:** `dist`
 
+### Correlated Inputs
+
+#### correlate
+
+Make inputs move together, and keep doing so through arithmetic. Returns one
+`dist` per input; each keeps its own distribution, and every expression built
+from them (totals, ratios, `prob_above`, …) carries the correlation.
+
+```sql
+WITH g AS (
+  SELECT pgprob.correlate('demand',
+           ARRAY[pgprob.normal(100, 10), pgprob.normal(200, 20)],
+           ARRAY[[1, 0.8], [0.8, 1]]::float8[]) AS c
+)
+SELECT pgprob.stddev(c[1] + c[2]) FROM g;
+-- ≈ 28.6 = sqrt(10² + 20² + 2·0.8·10·20); independent inputs would give 22.4
+```
+
+**Parameters:**
+- `id TEXT` - Names the group. Elements of one group are drawn together in each run
+- `dists dist[]` - Parametric distributions (`literal`, `normal`, `uniform`,
+  `triangular`, `beta`, `lognormal`, `pert`, `poisson`, `exponential`); not expressions
+- `correlations FLOAT8[]` - k×k correlation matrix, 2-D or flat row-major: symmetric,
+  1 on the diagonal, positive definite (use `shared` for a correlation of 1)
+
+**Returns:** `dist[]`
+
+The matrix is the correlation of the underlying normals (a Gaussian copula),
+as in `correlated_sample` and `simulate`. For normal inputs it is the
+correlation of the values; for others the rank correlation is a little lower
+(at most 0.018). An element used twice is one draw per run, like `shared`.
+Each element stores the whole matrix, so keep groups to tens of inputs.
+
+#### joint_samples
+
+Runs of several distributions drawn together, one row per run: export
+consistent scenarios. Shared inputs and correlated groups are drawn once per run.
+
+```sql
+WITH g AS (SELECT pgprob.correlate('demand',
+             ARRAY[pgprob.normal(100, 10), pgprob.normal(200, 20)],
+             ARRAY[1, 0.8, 0.8, 1]) AS c)
+SELECT sample_idx, values[1] AS north, values[2] AS south, values[1] + values[2] AS total
+FROM g, pgprob.joint_samples(ARRAY[c[1], c[2]], 1000, 42);
+```
+
+**Parameters:**
+- `dists dist[]` - Distributions to draw together
+- `n INTEGER DEFAULT 1000` - Number of runs
+- `seed BIGINT DEFAULT NULL` - Optional random seed
+
+**Returns:** `TABLE (sample_idx INTEGER, values FLOAT8[])`
+
 ### Correlated Sampling
+
+`correlated_pair` and `correlated_sample` return correlated numbers, not
+distributions: use `correlate` to compute with correlated inputs.
 
 #### correlated_pair
 
@@ -527,6 +626,38 @@ Numeric types cast automatically to `dist`:
 | `numeric` | `pgprob.normal(0,1) + 42.00::numeric` |
 | `text` | `'{"t":"normal","p":{"Normal":{"mu":0,"sigma":1}}}'::pgprob.dist` |
 
+## Shared inputs
+
+Every place a distribution appears in an expression is drawn on its own:
+`d - d` is not 0, because `d` is copied into the expression twice. Wrap an input
+in `shared(id, dist)` to draw it once per run, wherever it appears:
+
+```sql
+WITH x AS (SELECT pgprob.shared('deal-17/amount', pgprob.normal(100, 15)) AS d)
+SELECT pgprob.stddev(pgprob.dist_sub(d, d), 1000) FROM x;   -- 0
+```
+
+The id names the input: nodes with the same id must hold the same distribution,
+and different ids are drawn independently. A spreadsheet uses one id per cell.
+An id that appears once costs nothing extra.
+
+### inputs
+
+The distinct uncertain inputs of a distribution, without sampling.
+
+**Parameters:**
+- `dist dist` - The model to inspect
+
+**Returns:** `TABLE (kind TEXT, params JSONB, shared_id TEXT, correlated TEXT, uses INTEGER, draws INTEGER)`
+
+- `kind`, `params` - Constructor and its parameters (literals are not listed)
+- `shared_id` - Id of the nearest enclosing `shared`
+- `correlated` - `group[i]` for an element of a `correlate` group
+- `uses` - Places of the model that hold this input
+- `draws` - Independent draws per run: `uses`, or 1 when shared or correlated
+
+Rows with the most draws come first.
+
 ## Aggregates
 
 | Aggregate | Description |
@@ -537,6 +668,8 @@ Numeric types cast automatically to `dist`:
 | `pgprob.max(dist)` | Element-wise maximum across rows |
 
 All aggregates skip NULL values and return a `dist` that can be sampled or summarized.
+The result is one node over all rows, so it can be stored and read back however
+many rows there are (before 0.4.0, about 50 rows was the limit).
 
 ```sql
 SELECT pgprob.mean(pgprob.sum(cost_estimate), 10000) FROM project_tasks;
@@ -566,6 +699,8 @@ GROUP BY client_id;
 ## Example
 
 ```sql
+SET search_path TO pgprob, public;
+
 -- Monte Carlo project estimation
 CREATE TABLE tasks (
     name TEXT,
@@ -579,27 +714,32 @@ INSERT INTO tasks VALUES
 
 -- Total project duration with uncertainty
 SELECT pgprob.summarize(pgprob.sum(duration_estimate)) FROM tasks;
--- {"mean": 30, "p50": 29, "p95": 45, ...}
+-- {"mean": 33, "p50": 33, "p95": 41, "nan": 0, ...}
 
 -- Probability of finishing in 40 days
 SELECT pgprob.prob_below(pgprob.sum(duration_estimate), 40) FROM tasks;
--- 0.82 (82% chance)
+-- 0.92 (92% chance)
 
--- Financial model with conditionals
+-- Financial model with conditionals: the bonus is 5% of the same revenue the
+-- test sees, so revenue is shared
+WITH m AS (SELECT pgprob.shared('revenue', pgprob.normal(100000, 20000)) AS revenue)
 SELECT pgprob.mean(
     pgprob.if_above(
-        pgprob.normal(100000, 20000), 80000,
-        pgprob.normal(100000, 20000) * 0.05,  -- bonus if above target
+        revenue, 80000,
+        revenue * 0.05,                   -- bonus if above target
         pgprob.literal(0)
     ),
     10000
-) AS expected_bonus;
+) AS expected_bonus
+FROM m;
+-- ≈ 4460
 
--- Correlated risk analysis
-SELECT corr(val1, val2), avg(val1), avg(val2)
-FROM pgprob.correlated_pair(
-    pgprob.normal(100, 10),
-    pgprob.normal(50, 5),
-    0.8, 10000, 42
-);
+-- Correlated risk analysis: two markets that move together
+WITH g AS (SELECT pgprob.correlate('markets',
+             ARRAY[pgprob.normal(100, 10), pgprob.normal(50, 5)],
+             ARRAY[1, 0.8, 0.8, 1]) AS c)
+SELECT pgprob.prob_below(c[1] + c[2], 130) AS p_total_below_130,
+       pgprob.correlation(c[1], c[2])     AS correlation
+FROM g;
+-- 0.08 | 0.80
 ```

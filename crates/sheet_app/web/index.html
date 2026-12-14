@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>pg_sheet</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <header class="top">
+      <div class="name">
+        <h1 id="title">Sheets</h1>
+        <span id="source">Spreadsheets over live Postgres tables</span>
+      </div>
+      <div id="actions" hidden>
+        <button id="add-column"><i data-icon="column"></i>Add column</button>
+        <button id="new-pivot"><i data-icon="pivot"></i>Pivot</button>
+        <button id="new-chart"><i data-icon="chart"></i>Chart</button>
+        <button id="new-simulation"><i data-icon="simulation"></i>Simulation</button>
+        <button id="new-model"><i data-icon="model"></i>Model</button>
+        <button id="refresh"><i data-icon="refresh"></i>Refresh</button>
+        <button id="download"><i data-icon="down"></i>Download for Excel</button>
+        <button id="upload"><i data-icon="up"></i>Upload changes</button>
+        <button id="drop-pivot">Delete pivot</button>
+        <button id="drop-chart">Delete chart</button>
+        <button id="drop-simulation">Delete simulation</button>
+        <button id="drop-model">Delete model</button>
+      </div>
+    </header>
+    <nav class="tabs" aria-label="Sheets">
+      <div id="sheets"></div>
+      <button id="new-sheet"><i data-icon="plus"></i>New sheet</button>
+      <button id="import"><i data-icon="file"></i>Import Excel</button>
+    </nav>
+    <nav class="tabs views" id="view-tabs" aria-label="Views of the sheet" hidden>
+      <div id="views"></div>
+    </nav>
+    <div id="notices" role="region" aria-label="Notices" hidden></div>
+    <form id="bar" hidden>
+      <span id="where"></span>
+      <span class="fx" aria-hidden="true">fx</span>
+      <input id="formula" aria-label="Formula or value" spellcheck="false" autocomplete="off" />
+      <span id="lock" title="Raw data from Postgres"><i data-icon="lock"></i></span>
+    </form>
+    <div id="filter-bar" role="region" aria-label="Filter" hidden></div>
+    <main class="page">
+      <div id="grid"></div>
+      <div id="pivot" hidden></div>
+      <div id="chart" hidden></div>
+      <div id="simulation" hidden></div>
+      <div id="model" hidden></div>
+      <aside id="panel" hidden>
+        <section id="fields" aria-label="Pivot" hidden></section>
+        <section id="chart-fields" aria-label="Chart" hidden></section>
+        <section id="simulation-fields" aria-label="Simulation" hidden></section>
+        <section id="model-fields" aria-label="Model" hidden></section>
+        <section id="column" aria-label="About this column"></section>
+        <section id="filter" aria-label="Filter rows"></section>
+        <section id="values" aria-label="Values"></section>
+      </aside>
+      <section id="empty">
+        <h2>Your data, live in a spreadsheet</h2>
+        <p>Start from a table in the database, or drop in an Excel file.</p>
+        <div>
+          <button data-for="new-sheet" class="main">New sheet from a table</button>
+          <button data-for="import">Import an Excel file</button>
+        </div>
+      </section>
+    </main>
+    <footer id="status" hidden></footer>
+    <div id="message" role="status" hidden></div>
+    <dialog id="dialog"><form method="dialog"></form></dialog>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

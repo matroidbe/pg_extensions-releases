@@ -1,0 +1,30 @@
+[package]
+name = "sheet_app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Local web app for pg_sheet: a spreadsheet over live Postgres tables"
+
+[[bin]]
+name = "pg-sheet-app"
+path = "src/main.rs"
+
+[features]
+# Empty features for workspace compatibility with pgrx extensions
+pg14 = []
+pg15 = []
+pg16 = []
+pg17 = []
+pg18 = []
+
+[dependencies]
+axum = "0.8"
+rust-embed = "8"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-postgres = { workspace = true, features = ["with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1", features = ["serde"] }
+xlsx_core = { path = "../xlsx_core" }

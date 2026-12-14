@@ -350,7 +350,7 @@ impl Supervisor {
                 .with(|s| {
                     s.0[slot].begin(
                         name,
-                        std::process::id() as i32,
+                        unsafe { pgrx::pg_sys::MyProcPid },
                         now_unix(),
                         self.max_failures.get(),
                     )

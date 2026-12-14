@@ -17,11 +17,14 @@
 //! PostgreSQL and by embedded consumers are interchangeable.
 
 pub mod constructors;
+pub mod copula;
 pub mod dist;
 mod error;
 pub mod fit;
+pub mod inspect;
 pub mod ops;
 pub mod sample;
+pub mod special;
 
 pub use dist::{Dist, DistParams, DistType};
 pub use error::ProbError;

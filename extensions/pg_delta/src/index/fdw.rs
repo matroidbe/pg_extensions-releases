@@ -50,7 +50,13 @@ pub extern "C" fn pg_finfo_delta_fdw_handler() -> &'static pg_sys::Pg_finfo_reco
 
 #[no_mangle]
 #[pg_guard]
-pub unsafe extern "C-unwind" fn delta_fdw_validator(_fcinfo: pg_sys::FunctionCallInfo) {}
+pub unsafe extern "C-unwind" fn delta_fdw_validator(
+    _fcinfo: pg_sys::FunctionCallInfo,
+) -> pg_sys::Datum {
+    // PostgreSQL calls every C SQL function as PGFunction: Datum (*)(FunctionCallInfo).
+    // Returning () was UB natively and traps on wasm ("indirect call type mismatch").
+    pg_sys::Datum::from(0)
+}
 
 #[no_mangle]
 pub extern "C" fn pg_finfo_delta_fdw_validator() -> &'static pg_sys::Pg_finfo_record {

@@ -397,7 +397,7 @@ pub extern "C-unwind" fn pg_ortools_solver_worker_main(_arg: pg_sys::Datum) {
 
     pgrx::log!(
         "pg_ortools_solver: worker started, pid={}, database={}",
-        std::process::id(),
+        unsafe { pgrx::pg_sys::MyProcPid },
         database
     );
 

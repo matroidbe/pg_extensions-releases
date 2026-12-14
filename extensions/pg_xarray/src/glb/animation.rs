@@ -339,8 +339,7 @@ fn build_arrows_node(
 
     // Per-keyframe morphs: tail delta = 0, tip delta = arrow_scale*(u_k - u_0, v_k - v_0, 0).
     let mut morphs: Vec<MorphAttrs> = Vec::with_capacity(n_keyframes.saturating_sub(1));
-    for k in 1..n_keyframes {
-        let kf = &mesh.keyframes[k];
+    for kf in mesh.keyframes.iter().skip(1) {
         let flow_k = kf
             .flow_uv
             .as_ref()
