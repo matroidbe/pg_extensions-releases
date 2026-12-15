@@ -861,6 +861,7 @@ fn store_type(sheet: &str, column: &str, sql_type: &str) -> Result<(), String> {
 
 /// Rebuild the merged view after column changes.
 pub fn rebuild_merged_view(sheet_name: &str) -> Result<(), String> {
+    sync_source_columns(sheet_name)?;
     settle_types(sheet_name)?;
     let (query, types) = Sheet::load(sheet_name)?.query()?;
     for (column, sql_type) in types {
@@ -883,6 +884,56 @@ pub fn rebuild_merged_view(sheet_name: &str) -> Result<(), String> {
     crate::predict::remember(sheet_name)?;
     crate::models::check_states(sheet_name)?;
     pivots::rebuild_views(sheet_name)
+}
+
+/// Make the sheet's source columns the source table's columns as they are now.
+///
+/// They are recorded when the sheet is made, so a column dropped from the table
+/// later (or renamed: dropped under one name, added under another) stayed in
+/// the sheet and its merged view could no longer be built, and one added never
+/// appeared. Input and formula columns are left alone, also when a new source
+/// column has the same name: their cells are what people typed.
+fn sync_source_columns(sheet_name: &str) -> Result<(), String> {
+    let source = Spi::get_one_with_args::<String>(
+        "SELECT pg_catalog.quote_ident(source_schema) || '.' || pg_catalog.quote_ident(source_table)
+           FROM pgsheet._sheets WHERE name = $1",
+        &[sheet_name.into()],
+    )
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("Sheet '{}' not found", sheet_name))?;
+    let exists = Spi::get_one_with_args::<bool>(
+        "SELECT pg_catalog.to_regclass($1) IS NOT NULL",
+        &[source.as_str().into()],
+    )
+    .map_err(|e| e.to_string())?
+    .unwrap_or(false);
+    if !exists {
+        return Err(format!(
+            "The source table {} of sheet '{}' no longer exists",
+            source, sheet_name
+        ));
+    }
+    Spi::run_with_args(
+        "DELETE FROM pgsheet._columns c
+          WHERE c.sheet_name = $1 AND c.is_source
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_attribute a
+                 WHERE a.attrelid = pg_catalog.to_regclass($2)
+                   AND a.attname = c.col_name AND a.attnum > 0 AND NOT a.attisdropped)",
+        &[sheet_name.into(), source.as_str().into()],
+    )
+    .map_err(|e| e.to_string())?;
+    Spi::run_with_args(
+        "INSERT INTO pgsheet._columns (sheet_name, col_name, col_type, is_source, is_formula)
+         SELECT $1, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), true, false
+           FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = pg_catalog.to_regclass($2) AND a.attnum > 0 AND NOT a.attisdropped
+         ORDER BY a.attnum
+         ON CONFLICT (sheet_name, col_name) DO NOTHING",
+        &[sheet_name.into(), source.as_str().into()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// GRANT `privileges` ON `object` TO app_user, if that role exists.

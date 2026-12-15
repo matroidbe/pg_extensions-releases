@@ -353,6 +353,11 @@ SELECT * FROM pgsheet.sheets_using('sales', 'deals');  -- who to ask first
 SET pg_sheet.allow_source_ddl = on;                    -- go ahead anyway
 ```
 
+After a change to the source table goes through, `SELECT
+pgsheet.rebuild_sheet('pipeline')` brings the sheet up to date (0.4.1): a column
+dropped or renamed in the table leaves it, a new one joins it, and the input and
+formula columns stay.
+
 When such a change goes through anyway, or someone outside the owner role
 changes a sheet or a named value that its formulas use, the owners get a
 notice, also sent as `NOTIFY pg_sheet`:

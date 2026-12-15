@@ -468,9 +468,11 @@ fn drop_sheet(name: &str) -> bool {
 
 /// Rebuild a sheet's merged view.
 ///
-/// Sheets made by pg_sheet 0.3 keep their old view, in which every column is
-/// text, until a column changes or this is called. Views that depend on the
-/// merged view are dropped.
+/// The source columns become the source table's columns as they are now: one
+/// dropped or renamed since leaves the sheet, one added joins it (call this
+/// after changing the source table). Sheets made by pg_sheet 0.3 keep their old
+/// view, in which every column is text, until a column changes or this is
+/// called. Views that depend on the merged view are dropped.
 #[pg_extern]
 fn rebuild_sheet(name: &str) -> bool {
     match governance::require_owner(name).and_then(|()| sheets::rebuild_merged_view(name)) {

@@ -1,0 +1,2 @@
+-- pg_sheet 0.4.0 -> 0.4.1
+-- No SQL changes: rebuild_sheet now takes the source table's columns as they are.

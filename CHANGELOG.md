@@ -6,6 +6,18 @@ snapshot of the whole repo; each extension also carries its own version in its
 
 ## Unreleased
 
+## v0.8.1 — 2026-12-15
+
+Extension versions: pg_sheet 0.4.1.
+
+### Fixed
+- **pg_sheet 0.4.1**: a sheet kept the source columns it was made with. A
+  column dropped or renamed in the source table stayed in the sheet, so its
+  merged view could no longer be built, and one added never appeared.
+  `rebuild_sheet` now takes the source table's columns as they are: gone ones
+  leave, new ones join, and input and formula columns (with their cells) stay,
+  also when a new source column has the same name as one.
+
 ## v0.8.0 — 2026-12-14
 
 Extension versions: pg_feature 0.5.0, pg_prob 0.4.0, pg_sheet 0.4.0. pg_feature

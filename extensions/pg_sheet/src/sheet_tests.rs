@@ -240,6 +240,42 @@ mod tests {
         assert_eq!(cell(BETA, "f"), some("400"));
     }
 
+    /// A rebuild takes the source table's columns as they are now: one dropped
+    /// from the table leaves the sheet, one added joins it, and the cells
+    /// typed into the sheet stay.
+    #[pg_test]
+    fn test_rebuild_follows_the_source_columns() {
+        setup();
+        set(ACME, "conf", "0.5");
+        run("SET LOCAL pg_sheet.allow_source_ddl = on");
+        run("ALTER TABLE sales.deals DROP COLUMN qty CASCADE");
+        run("ALTER TABLE sales.deals ADD COLUMN region text DEFAULT 'eu'");
+        run("SELECT pgsheet.rebuild_sheet('p')");
+        let sources = text(
+            "SELECT string_agg(col_name, ',' ORDER BY col_name) \
+               FROM pgsheet.list_columns('p') WHERE is_source",
+        );
+        assert_eq!(sources, some("due,id,name,region,revenue,stage,won"));
+        assert_eq!(cell(ACME, "region"), some("eu"));
+        assert_eq!(cell(ACME, "conf"), some("0.5"));
+    }
+
+    /// A source column renamed under the same name an input column already
+    /// has keeps the input column: its cells are what someone typed.
+    #[pg_test]
+    fn test_rebuild_keeps_a_colliding_input_column() {
+        setup();
+        set(ACME, "note", "keep me");
+        run("SET LOCAL pg_sheet.allow_source_ddl = on");
+        run("ALTER TABLE sales.deals RENAME COLUMN name TO note");
+        run("SELECT pgsheet.rebuild_sheet('p')");
+        assert_eq!(
+            text("SELECT is_source::text FROM pgsheet.list_columns('p') WHERE col_name = 'note'"),
+            some("false")
+        );
+        assert_eq!(cell(ACME, "note"), some("keep me"));
+    }
+
     #[pg_test]
     fn test_cell_formulas() {
         setup();
