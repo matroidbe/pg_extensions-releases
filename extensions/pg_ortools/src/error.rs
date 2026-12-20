@@ -33,6 +33,9 @@ pub enum PgOrtoolsError {
 
     #[error("{0}")]
     Core(#[from] ortools_core::OrtoolsCoreError),
+
+    #[error("{0}")]
+    Model(#[from] ortools_core::dsl::Error),
 }
 
 impl From<pgrx::spi::Error> for PgOrtoolsError {

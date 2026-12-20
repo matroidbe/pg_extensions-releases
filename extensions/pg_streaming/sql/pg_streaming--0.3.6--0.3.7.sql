@@ -1,0 +1,2 @@
+-- pg_streaming 0.3.6 -> 0.3.7
+-- No SQL changes: the `parquet` parser is built on parquet and arrow 59 (from 53).

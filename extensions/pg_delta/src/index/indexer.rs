@@ -175,26 +175,37 @@ fn do_index(name: &str, location: &str, storage_override: Option<&Value>) -> Res
     // Read everything from the Delta log inside the async block; return owned
     // data so SPI runs after the runtime is dropped (no SPI inside async).
     let (version, adds, schema_snapshot, partition_keys) = runtime.block_on(async {
-        let table = deltalake::open_table_with_storage_options(location, storage_options)
-            .await
-            .map_err(|e| format!("failed to open Delta table: {}", e))?;
+        let table = deltalake::open_table_with_storage_options(
+            crate::storage::table_url(location)?,
+            storage_options,
+        )
+        .await
+        .map_err(|e| format!("failed to open Delta table: {}", e))?;
 
-        let version = table.version();
+        let version = crate::storage::table_version(&table);
         let state = table
             .snapshot()
             .map_err(|e| format!("failed to get snapshot: {}", e))?;
-        let adds: Vec<deltalake::kernel::Add> = state
-            .file_actions()
-            .map_err(|e| format!("failed to read file actions: {}", e))?;
-        let schema = table
-            .get_schema()
-            .map_err(|e| format!("failed to read schema: {}", e))?;
-        let schema_snapshot = build_schema_snapshot(schema);
-        let partition_keys = table
-            .metadata()
-            .map_err(|e| format!("failed to read metadata: {}", e))?
-            .partition_columns
-            .clone();
+        let files: Vec<_> = futures::TryStreamExt::try_collect(
+            state
+                .snapshot()
+                .file_views(table.log_store().as_ref(), None),
+        )
+        .await
+        .map_err(|e| format!("failed to read file actions: {}", e))?;
+        let adds: Vec<IndexedFile> = files
+            .iter()
+            .map(|f| IndexedFile {
+                path: f.path().into_owned(),
+                size: f.size(),
+                stats: f.stats(),
+                partition_values: f.partition_values_map(),
+                has_deletion_vector: f.deletion_vector_descriptor().is_some(),
+                modification_time: f.modification_time(),
+            })
+            .collect();
+        let schema_snapshot = build_schema_snapshot(&state.schema());
+        let partition_keys = state.metadata().partition_columns().to_vec();
 
         Ok::<_, String>((version, adds, schema_snapshot, partition_keys))
     })?;
@@ -222,13 +233,25 @@ fn do_index(name: &str, location: &str, storage_override: Option<&Value>) -> Res
             parsed.num_records,
             partition_values.as_ref(),
             parsed.column_stats.as_ref(),
-            add.deletion_vector.is_some(),
+            add.has_deletion_vector,
             add.modification_time,
         )?;
         count += 1;
     }
 
     Ok(count)
+}
+
+/// A data file of the table, as the Delta log lists it
+struct IndexedFile {
+    /// Relative to the table, URL-decoded
+    path: String,
+    size: i64,
+    /// The file's statistics JSON
+    stats: Option<String>,
+    partition_values: std::collections::HashMap<String, Option<String>>,
+    has_deletion_vector: bool,
+    modification_time: i64,
 }
 
 fn validate_uri(uri: &str) -> Result<(), String> {

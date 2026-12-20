@@ -21,6 +21,9 @@ pub struct SolveJobConfig {
     /// behavior. "cpsat" (scheduling) requires the `cpsat` build feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
+    /// For a model: the row of `model_solutions` to fill in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_solution: Option<i64>,
 }
 
 /// A claimed solve job ready for processing
@@ -320,6 +323,7 @@ mod tests {
         let config = SolveJobConfig {
             time_limit_seconds: Some(60),
             strategy: None,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -341,6 +345,7 @@ mod tests {
         let config = SolveJobConfig {
             time_limit_seconds: Some(30),
             strategy: Some("tabu_search".to_string()),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -373,6 +378,7 @@ mod tests {
             let config = SolveJobConfig {
                 time_limit_seconds: Some(30),
                 strategy: Some(s.to_string()),
+                ..Default::default()
             };
             let json = serde_json::to_string(&config).unwrap();
             let parsed: SolveJobConfig = serde_json::from_str(&json).unwrap();

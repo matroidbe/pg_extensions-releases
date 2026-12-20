@@ -5,10 +5,11 @@
 
 use crate::error::PgOrtoolsError;
 use crate::jobs;
+use crate::solver;
 use pgrx::bgworkers::*;
 use pgrx::prelude::*;
 use std::ffi::CString;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // =============================================================================
 // GUC Settings
@@ -30,8 +31,10 @@ static SOLVER_DATABASE: pgrx::GucSetting<Option<CString>> =
 /// Solver time limit in seconds
 static SOLVER_TIME_LIMIT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(300);
 
-/// Variable count threshold for auto strategy (MIP below, local search above)
-static AUTO_THRESHOLD: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(500);
+/// Variable count from which the auto strategy uses local search. HiGHS proved
+/// the optimum of a 144,000-variable roster in 10 s (design/pg_ortools/model.md),
+/// so this is high.
+static AUTO_THRESHOLD: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(200_000);
 
 /// Default algorithm for local search
 static DEFAULT_ALGORITHM: pgrx::GucSetting<Option<CString>> =
@@ -95,7 +98,7 @@ pub fn register_gucs() {
     pgrx::GucRegistry::define_int_guc(
         c"pg_ortools.auto_threshold",
         c"Variable count threshold for auto strategy",
-        c"Problems with more variables than this use local search instead of MIP",
+        c"Problems with at least this many yes/no variables use local search instead of MIP",
         &AUTO_THRESHOLD,
         1,
         1000000,
@@ -131,16 +134,14 @@ pub fn get_database() -> String {
     )
 }
 
+/// `pg_ortools.solver_time_limit` as a solve budget.
+pub fn solver_time_limit() -> Duration {
+    Duration::from_secs(get_solver_time_limit().max(1) as u64)
+}
+
 /// Get solver time limit in seconds
 pub fn get_solver_time_limit() -> i32 {
     SOLVER_TIME_LIMIT.get()
-}
-
-/// CP-SAT solve budget from `pg_ortools.solver_time_limit`, used to bound the
-/// synchronous `solve_cp_sync` so it can never run indefinitely proving optimality.
-#[cfg(feature = "cpsat")]
-pub fn cp_solve_limits() -> ortools_core::cpsat::SolveLimits {
-    ortools_core::cpsat::SolveLimits::from_secs(get_solver_time_limit() as i64)
 }
 
 /// Get auto threshold (variable count above which local search is used)
@@ -176,11 +177,10 @@ pub fn register_background_worker() {
 // Job Processing
 // =============================================================================
 
-/// How often a running CP solve actually hits the database to check whether its
+/// How often a running solve actually hits the database to check whether its
 /// job was cancelled. The engine polls its termination hook far more often than
 /// this; between checks the cached answer is returned, so the DB cost of
 /// cancellation polling stays negligible.
-#[cfg(feature = "cpsat")]
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Run a claimed job to completion, managing its own short transactions.
@@ -224,11 +224,16 @@ fn run_job(job: jobs::SolveJob) -> Result<(), PgOrtoolsError> {
         .unwrap_or_else(get_solver_time_limit);
     let time_limit = Duration::from_secs(time_limit_secs.max(1) as u64);
 
+    if let Some(solution) = job.config.model_solution {
+        let solver = strategy.as_deref().unwrap_or("auto");
+        return run_model_job(job_id, &problem, solution, solver, time_limit);
+    }
+
     match strategy.as_deref() {
         Some("cpsat") => {
             #[cfg(feature = "cpsat")]
             {
-                run_cpsat_job(job_id, &problem, time_limit_secs)?;
+                run_cpsat_job(job_id, &problem, time_limit)?;
             }
             #[cfg(not(feature = "cpsat"))]
             {
@@ -238,60 +243,65 @@ fn run_job(job: jobs::SolveJob) -> Result<(), PgOrtoolsError> {
                 ));
             }
         }
-        Some("hill_climbing")
-        | Some("tabu_search")
-        | Some("simulated_annealing")
-        | Some("late_acceptance") => {
-            let algorithm = crate::metaheuristic::parse_algorithm(strategy.as_deref().unwrap())?;
-            let solution = BackgroundWorker::transaction(|| {
-                crate::metaheuristic::solve_from_db(&problem, &algorithm, time_limit)
+        name => {
+            let solver = name.unwrap_or("mip");
+            let job = BackgroundWorker::transaction(|| {
+                solver::load(&problem, solver, false, time_limit)
             })?;
-            finalize_job(job_id, &problem, || {
-                crate::solver::store_solution(&problem, &solution)
-            })?;
-        }
-        Some("auto") => {
-            let var_count = BackgroundWorker::transaction(|| count_variables(&problem));
-            if var_count < get_auto_threshold() as i64 {
-                // solve_problem stores its own solution.
-                BackgroundWorker::transaction(|| crate::solver::solve_problem(&problem, false))?;
-                finalize_job(job_id, &problem, || Ok(()))?;
-            } else {
-                let algo = crate::metaheuristic::parse_algorithm(&get_default_algorithm())?;
-                let solution = BackgroundWorker::transaction(|| {
-                    crate::metaheuristic::solve_from_db(&problem, &algo, time_limit)
-                })?;
-                finalize_job(job_id, &problem, || {
-                    crate::solver::store_solution(&problem, &solution)
-                })?;
+            // No transaction is open during the solve.
+            match job.run(&mut cancel_poll(job_id)) {
+                Ok(solution) => finalize_job(job_id, &problem, || {
+                    solver::store_solution(&problem, &solution)
+                })?,
+                Err(e) => {
+                    let message = e.to_string();
+                    BackgroundWorker::transaction(|| solver::store_error(&problem, &message))?;
+                    return Err(e);
+                }
             }
-        }
-        Some("mip") | None => {
-            // solve_problem stores its own solution.
-            BackgroundWorker::transaction(|| crate::solver::solve_problem(&problem, false))?;
-            finalize_job(job_id, &problem, || Ok(()))?;
-        }
-        Some(unknown) => {
-            return Err(PgOrtoolsError::InvalidParameter(format!(
-                "Unknown strategy: '{}'. Valid: mip, cpsat, hill_climbing, tabu_search, \
-                 simulated_annealing, late_acceptance, auto",
-                unknown
-            )));
         }
     }
 
     Ok(())
 }
 
-/// Count a problem's variables (for the `auto` strategy). Must run in a transaction.
-fn count_variables(problem: &str) -> i64 {
-    Spi::get_one_with_args::<i64>(
-        "SELECT COUNT(*)::bigint FROM pgortools.variables v \
-         JOIN pgortools.problems p ON v.problem_id = p.id WHERE p.name = $1",
-        &[problem.into()],
-    )
-    .unwrap_or(Some(0))
-    .unwrap_or(0)
+/// Solve a model that a session has filled with data and queued.
+fn run_model_job(
+    job_id: i64,
+    name: &str,
+    solution: i64,
+    solver: &str,
+    time: Duration,
+) -> Result<(), PgOrtoolsError> {
+    let expanded = BackgroundWorker::transaction(|| crate::models::load_pending(solution))?;
+    let result = crate::models::run(&expanded, solver, time, &mut cancel_poll(job_id))?;
+    finalize_job(job_id, name, || {
+        crate::models::store_result(solution, &result)
+    })
+}
+
+/// A check for `cancel_solve(job_id)`, to hand to a running solver.
+fn cancel_poll(job_id: i64) -> impl FnMut() -> bool {
+    let mut last_poll = Instant::now();
+    move || {
+        if last_poll.elapsed() < CANCEL_POLL_INTERVAL {
+            return false;
+        }
+        last_poll = Instant::now();
+        match BackgroundWorker::transaction(|| jobs::is_job_cancelled(job_id)) {
+            Ok(c) => c,
+            // A transient read failure must not abort a long solve — the time
+            // budget still bounds it. Keep going and retry on the next poll.
+            Err(e) => {
+                pgrx::log!(
+                    "pg_ortools_solver: cancel poll failed for job {}: {}",
+                    job_id,
+                    e
+                );
+                false
+            }
+        }
+    }
 }
 
 /// Finalise a solved job in one short transaction: if it was cancelled mid-solve,
@@ -321,43 +331,16 @@ fn finalize_job(
     })
 }
 
-/// Load → solve → store a CP-SAT job. The solve is bounded by `time_limit_secs`
+/// Load → solve → store a CP-SAT job. The solve is bounded by `time`
 /// and cancellable: a throttled poll of the job's `cancelled` state feeds the
 /// engine's cooperative termination hook, so `cancel_solve` stops it mid-search
 /// instead of waiting for the whole (possibly unbounded) proof to finish.
 #[cfg(feature = "cpsat")]
-fn run_cpsat_job(job_id: i64, problem: &str, time_limit_secs: i32) -> Result<(), PgOrtoolsError> {
-    use ortools_core::cpsat::SolveLimits;
-    use std::time::Instant;
-
-    // Load inside a transaction; the owned model outlives it, so the solve below
-    // holds no transaction (and thus no locks) and the cancel poll can open its own.
-    let (model, names) = BackgroundWorker::transaction(|| crate::cpsat::load_cp_model(problem))?;
-
-    let mut last_poll = Instant::now();
-    let mut cancelled = || {
-        if last_poll.elapsed() < CANCEL_POLL_INTERVAL {
-            return false;
-        }
-        last_poll = Instant::now();
-        match BackgroundWorker::transaction(|| jobs::is_job_cancelled(job_id)) {
-            Ok(c) => c,
-            // A transient read failure must not abort a long solve — the time
-            // budget still bounds it. Keep going and retry on the next poll.
-            Err(e) => {
-                pgrx::log!(
-                    "pg_ortools_solver: cancel poll failed for job {}: {}",
-                    job_id,
-                    e
-                );
-                false
-            }
-        }
-    };
-
-    let limits = SolveLimits::from_secs(time_limit_secs as i64);
-    let outcome = model.solve_with(&limits, &mut cancelled);
-    let result = crate::cpsat::outcome_to_json(&outcome, &model, &names);
+fn run_cpsat_job(job_id: i64, problem: &str, time: Duration) -> Result<(), PgOrtoolsError> {
+    // Load inside a transaction and solve outside it, holding no locks, so that the
+    // cancel poll can open its own.
+    let schedule = BackgroundWorker::transaction(|| crate::cpsat::load_schedule(problem))?;
+    let result = schedule.solve(time, &mut cancel_poll(job_id))?;
 
     finalize_job(job_id, problem, || {
         crate::cpsat::store_cp_solution(problem, &result)

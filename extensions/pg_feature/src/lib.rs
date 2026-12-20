@@ -8,7 +8,9 @@ use pgrx::datum::TimestampWithTimeZone;
 use pgrx::prelude::*;
 use std::ffi::CString;
 
+mod build;
 mod dfs;
+mod engine;
 mod interesting_values;
 mod primitives;
 mod relationships;
@@ -62,6 +64,9 @@ pub enum PgFeatureError {
 
     #[error("SPI error: {0}")]
     SpiError(String),
+
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
 }
 
 impl From<pgrx::spi::Error> for PgFeatureError {
@@ -83,6 +88,18 @@ static DEFAULT_TRANS_PRIMITIVES: pgrx::GucSetting<Option<CString>> =
     pgrx::GucSetting::<Option<CString>>::new(None);
 
 static MAX_FEATURES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(500);
+
+static RUNNING_AGGREGATES: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
+
+static EXPORT_DIR: pgrx::GucSetting<Option<CString>> =
+    pgrx::GucSetting::<Option<CString>>::new(None);
+
+static DUCKDB_MEMORY_LIMIT: pgrx::GucSetting<Option<CString>> =
+    pgrx::GucSetting::<Option<CString>>::new(None);
+
+/// How much the duckdb engine may spill to disk (default: nothing)
+static DUCKDB_SPILL_LIMIT: pgrx::GucSetting<Option<CString>> =
+    pgrx::GucSetting::<Option<CString>>::new(Some(c"0"));
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -112,6 +129,45 @@ pub extern "C-unwind" fn _PG_init() {
         c"Comma-separated list of transform primitives (default: year,month,weekday)",
         &DEFAULT_TRANS_PRIMITIVES,
         pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+
+    pgrx::GucRegistry::define_bool_guc(
+        c"pg_feature.running_aggregates",
+        c"Compute event-time parent aggregations as running window aggregates",
+        c"With one cutoff per target row at its own time, all-time parent aggregations over the \
+target's rows are window functions instead of a lateral scan per row (default: on)",
+        &RUNNING_AGGREGATES,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+
+    pgrx::GucRegistry::define_string_guc(
+        c"pg_feature.export_dir",
+        c"Directory export_matrix writes Arrow files in",
+        c"Files go in <export_dir>/<database>/<project>/ (default: $PGDATA/pg_feature)",
+        &EXPORT_DIR,
+        pgrx::GucContext::Suset,
+        pgrx::GucFlags::default(),
+    );
+
+    pgrx::GucRegistry::define_string_guc(
+        c"pg_feature.duckdb_memory_limit",
+        c"Memory the duckdb engine may use",
+        c"A DuckDB size such as '8GB' (default: a quarter of the machine's memory); an export \
+          that needs more fails, unless pg_feature.duckdb_spill_limit lets it spill",
+        &DUCKDB_MEMORY_LIMIT,
+        pgrx::GucContext::Suset,
+        pgrx::GucFlags::default(),
+    );
+
+    pgrx::GucRegistry::define_string_guc(
+        c"pg_feature.duckdb_spill_limit",
+        c"Disk the duckdb engine may spill to beyond its memory limit",
+        c"A DuckDB size such as '50GB', in <export_dir>/<database>/<project>/tmp (default: 0, \
+          no spilling: an export that does not fit in memory fails)",
+        &DUCKDB_SPILL_LIMIT,
+        pgrx::GucContext::Suset,
         pgrx::GucFlags::default(),
     );
 
@@ -188,7 +244,9 @@ CREATE TABLE IF NOT EXISTS pgft.feature_matrices (
     output_type TEXT NOT NULL DEFAULT 'table',
     feature_count INT NOT NULL,
     row_count BIGINT NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    -- synthesize_features' arguments, from which build_matrix plans again
+    params JSONB
 );
 
 -- Pinned interesting values (conditional aggregations)
@@ -216,6 +274,51 @@ CREATE TABLE IF NOT EXISTS pgft.spatial_relationships (
     relationship_name TEXT,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     UNIQUE(table_schema, table_name, column_name, other_schema, other_table, other_column, radius)
+);
+
+-- Matrix builds (build_matrix): one job per project, one row per batch
+CREATE TABLE IF NOT EXISTS pgft.build_jobs (
+    project_name TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('running', 'failed', 'done')),
+    -- planning, running aggregates, batches, finishing, done
+    phase TEXT NOT NULL DEFAULT 'planning',
+    phase_since TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    batch_sql TEXT NOT NULL,
+    -- with prune: batch_sql that also records the batch's statistics
+    -- (build_stats) and returns its row count
+    stats_sql TEXT,
+    search_path TEXT NOT NULL,
+    batch_size BIGINT NOT NULL,
+    n_batches INT NOT NULL,
+    coordinator_pid INT,
+    coordinator_start TIMESTAMPTZ,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    finished_at TIMESTAMPTZ,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS pgft.build_batches (
+    project_name TEXT NOT NULL REFERENCES pgft.build_jobs ON DELETE CASCADE,
+    batch_no INT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'failed')),
+    row_count BIGINT,
+    finished_at TIMESTAMPTZ,
+    error TEXT,
+    -- the backend that built it: the CALLing session or a worker
+    built_by INT,
+    PRIMARY KEY (project_name, batch_no)
+);
+
+-- Per batch, per feature (arrays in feature order): NULLs, min and max as
+-- text, and a hash of (row, value) pairs; prune combines them
+CREATE TABLE IF NOT EXISTS pgft.build_stats (
+    project_name TEXT NOT NULL REFERENCES pgft.build_jobs ON DELETE CASCADE,
+    batch_no INT NOT NULL,
+    rows BIGINT NOT NULL,
+    nulls BIGINT[],
+    mins TEXT[],
+    maxs TEXT[],
+    hashes BIGINT[],
+    PRIMARY KEY (project_name, batch_no)
 );
 
 -- Create indexes for better query performance
@@ -275,6 +378,30 @@ pub(crate) fn get_default_trans_primitives() -> Vec<String> {
 /// Get max features limit from GUC
 pub(crate) fn get_max_features() -> i32 {
     MAX_FEATURES.get()
+}
+
+pub(crate) fn export_dir() -> Option<String> {
+    EXPORT_DIR
+        .get()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|d| !d.is_empty())
+}
+
+pub(crate) fn duckdb_spill_limit() -> Option<String> {
+    DUCKDB_SPILL_LIMIT
+        .get()
+        .map(|s| s.to_string_lossy().into_owned())
+}
+
+pub(crate) fn duckdb_memory_limit() -> Option<String> {
+    DUCKDB_MEMORY_LIMIT
+        .get()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|d| !d.is_empty())
+}
+
+pub(crate) fn running_aggregates_enabled() -> bool {
+    RUNNING_AGGREGATES.get()
 }
 
 /// Get default depth from GUC
@@ -642,8 +769,9 @@ fn remove_spatial_relationship(relationship_id: i64) -> bool {
 /// Summary table with project_name, feature_count, row_count, output_name
 ///
 /// # Output Objects
-/// Always creates a materialized view and auxiliary views:
-/// - `{output_name}` - Materialized view with features (refresh with REFRESH MATERIALIZED VIEW)
+/// Always creates a table and auxiliary views:
+/// - `{output_name}` - Table with features (rebuild with `CALL pgft.build_matrix(project)`;
+///   `build => false` leaves it empty for that)
 /// - `{output_name}_train` - View excluding cutoff_time (ML ready, use SELECT *)
 /// - `{output_name}_live` - View with cutoff = now() (real-time inference)
 #[pg_extern]
@@ -673,6 +801,7 @@ fn synthesize_features(
     novelty_columns: default!(Option<Vec<String>>, "NULL"),
     deviations: default!(Option<bool>, false),
     same_columns: default!(Option<Vec<String>>, "NULL"),
+    build: default!(Option<bool>, true),
 ) -> TableIterator<
     'static,
     (
@@ -698,32 +827,32 @@ fn synthesize_features(
         );
     }
 
-    match dfs::synthesize_features_impl(
-        project_name,
-        target_table,
-        target_id,
-        cutoff_time,
-        cutoff_times_table,
-        cutoff_col,
-        cutoff_interval,
-        windows.as_deref(),
-        tables.as_deref(),
-        &agg_prims,
-        &trans_prims,
-        &where_prims,
-        max_interesting_values.unwrap_or(0),
-        window_ratios.unwrap_or(false),
-        prune.unwrap_or(false),
-        ignore_columns.as_deref().unwrap_or(&[]),
-        agg_trans_primitives.as_deref().unwrap_or(&[]),
-        parents.unwrap_or(false),
-        novelty_columns.as_deref().unwrap_or(&[]),
-        deviations.unwrap_or(false),
-        same_columns.as_deref().unwrap_or(&[]),
-        depth,
-        out_name,
-        exists_behavior,
-    ) {
+    let params = dfs::SynthParams {
+        project_name: project_name.to_string(),
+        target_table: target_table.to_string(),
+        target_id: target_id.to_string(),
+        cutoff_time: cutoff_time.map(|t| t.to_iso_string()),
+        cutoff_times_table: cutoff_times_table.map(str::to_string),
+        cutoff_time_column: cutoff_col.to_string(),
+        cutoff_interval: cutoff_interval.map(str::to_string),
+        windows,
+        tables,
+        agg_primitives: agg_prims,
+        trans_primitives: trans_prims,
+        where_primitives: where_prims,
+        max_interesting_values: max_interesting_values.unwrap_or(0),
+        window_ratios: window_ratios.unwrap_or(false),
+        prune: prune.unwrap_or(false),
+        ignore_columns: ignore_columns.unwrap_or_default(),
+        agg_trans_primitives: agg_trans_primitives.unwrap_or_default(),
+        parents: parents.unwrap_or(false),
+        novelty_columns: novelty_columns.unwrap_or_default(),
+        deviations: deviations.unwrap_or(false),
+        same_columns: same_columns.unwrap_or_default(),
+        max_depth: depth,
+        output_name: out_name.to_string(),
+    };
+    match dfs::synthesize_features_impl(&params, exists_behavior, build.unwrap_or(true)) {
         Ok(result) => TableIterator::once((
             result.project_name,
             result.feature_count,
@@ -733,6 +862,307 @@ fn synthesize_features(
         Err(e) => pgrx::error!("Feature synthesis failed: {}", e),
     }
 }
+
+/// Set up a matrix build (`CALL build_matrix` step 1): plan, store the batch
+/// SQL, number the cutoffs into batches, or resume an unfinished build
+#[pg_extern]
+fn _build_prepare(project_name: &str, batch_size: i64, restart: bool) {
+    if let Err(e) = build::prepare(project_name, batch_size, restart) {
+        pgrx::error!("build_matrix: {}", e);
+    }
+}
+
+/// One step of computing a prepared build's running tables (start_build's
+/// coordinator and workers, together): computes one group no other process
+/// is computing; `computed`, `waiting`, `done` or `stop`
+#[pg_extern]
+fn _build_running_step(project_name: &str) -> String {
+    match build::running_step(project_name) {
+        Ok(step) => step.to_string(),
+        Err(e) => pgrx::error!("build_matrix: {}", e),
+    }
+}
+
+/// Start up to `workers` background workers on a prepared build; returns how
+/// many started
+#[pg_extern]
+fn _build_launch(project_name: &str, workers: i32) -> i32 {
+    build::launch(project_name, workers)
+}
+
+/// End a build: raise a failed batch's error, else prune and record counts
+#[pg_extern]
+fn _build_finish(project_name: &str) {
+    match build::finish(project_name) {
+        Ok((rows, features)) => pgrx::notice!(
+            "pg_feature: built {} rows of {} features for '{}'",
+            rows,
+            features,
+            project_name
+        ),
+        Err(e) => pgrx::error!("build_matrix: {}", e),
+    }
+}
+
+/// Keep only these features of a project (and what a kept window ratio or
+/// deviation is computed from): the others' columns leave the matrix and its
+/// views, nothing is recomputed, and later builds compute only these.
+/// For the features a model found useful (pg_augur's `explain`). Returns how
+/// many are kept
+#[pg_extern]
+fn keep_features(project_name: &str, features: Vec<String>) -> i32 {
+    match build::keep_features(project_name, &features) {
+        Ok(n) => n,
+        Err(e) => pgrx::error!("keep_features: {}", e),
+    }
+}
+
+/// Compute a project's matrix with the DuckDB engine and write it, with the
+/// target's `export_columns` (label, base columns), as an Arrow IPC file;
+/// returns its path. Defined with `synthesize_features` (`build => false`
+/// is enough); no table is written. Needs pg_write_server_files
+#[pg_extern]
+fn export_matrix(
+    project_name: &str,
+    export_columns: default!(Vec<String>, "ARRAY[]::text[]"),
+    threads: default!(i32, 0),
+) -> String {
+    match engine::export_matrix(project_name, &export_columns, threads.max(0) as usize) {
+        Ok(path) => path,
+        Err(e) => pgrx::error!("export_matrix: {}", e),
+    }
+}
+
+/// Build a project's matrix in the background, like `CALL build_matrix`, and
+/// return at once; follow it with `pgft.build_status(project)`
+#[pg_extern]
+fn start_build(
+    project_name: &str,
+    workers: default!(i32, 4),
+    batch_size: default!(i64, 10000),
+    restart: default!(bool, false),
+) {
+    match build::start(project_name, workers, batch_size, restart) {
+        Ok(_) => pgrx::notice!(
+            "pg_feature: building '{}' in the background once this transaction commits; \
+             SELECT * FROM pgft.build_status('{}')",
+            project_name,
+            project_name
+        ),
+        Err(e) => pgrx::error!("start_build: {}", e),
+    }
+}
+
+// One batch, and the build procedure (design: "Building Large Matrices").
+// PL/pgSQL because a batch's error is caught in a subtransaction (EXCEPTION)
+// and recorded, and the procedure commits after each batch.
+pgrx::extension_sql!(
+    r#"
+CREATE FUNCTION pgft._build_next(p_project text, p_as_worker boolean DEFAULT false)
+RETURNS integer LANGUAGE plpgsql AS $fn$
+DECLARE
+    v_batch integer;
+    v_sql text;
+    v_stats text;
+    v_path text;
+    v_rows bigint;
+BEGIN
+    -- A worker stops when its coordinator is gone: the CALL that started it
+    -- no longer running, or start_build's coordinator process exited
+    -- (coordinator_start NULL)
+    IF p_as_worker AND NOT EXISTS (
+        SELECT 1 FROM pgft.build_jobs j JOIN pg_stat_activity a ON a.pid = j.coordinator_pid
+        WHERE j.project_name = p_project AND j.status = 'running'
+          AND (j.coordinator_start IS NULL
+               OR (a.state = 'active' AND a.query_start = j.coordinator_start))
+    ) THEN
+        RETURN NULL;
+    END IF;
+    SELECT b.batch_no INTO v_batch
+    FROM pgft.build_batches b JOIN pgft.build_jobs j ON j.project_name = b.project_name
+    WHERE b.project_name = p_project AND b.status = 'pending' AND j.status = 'running'
+    ORDER BY b.batch_no LIMIT 1
+    FOR UPDATE OF b SKIP LOCKED;
+    IF v_batch IS NULL THEN
+        RETURN NULL;
+    END IF;
+    SELECT j.batch_sql, j.stats_sql, j.search_path INTO v_sql, v_stats, v_path
+    FROM pgft.build_jobs j WHERE j.project_name = p_project;
+    BEGIN
+        PERFORM set_config('search_path', v_path, true);
+        IF v_stats IS NOT NULL THEN
+            EXECUTE v_stats INTO v_rows USING v_batch;
+        ELSIF position('$1' IN v_sql) > 0 THEN
+            EXECUTE v_sql USING v_batch;
+            GET DIAGNOSTICS v_rows = ROW_COUNT;
+        ELSE
+            EXECUTE v_sql;
+            GET DIAGNOSTICS v_rows = ROW_COUNT;
+        END IF;
+        UPDATE pgft.build_batches b
+        SET status = 'done', row_count = v_rows, finished_at = clock_timestamp(), error = NULL,
+            built_by = pg_backend_pid()
+        WHERE b.project_name = p_project AND b.batch_no = v_batch;
+    EXCEPTION WHEN OTHERS THEN
+        UPDATE pgft.build_batches b
+        SET status = 'failed', error = SQLERRM, finished_at = clock_timestamp()
+        WHERE b.project_name = p_project AND b.batch_no = v_batch;
+        UPDATE pgft.build_jobs j
+        SET status = 'failed', error = format('batch %s: %s', v_batch, SQLERRM)
+        WHERE j.project_name = p_project;
+    END;
+    RETURN v_batch;
+END
+$fn$;
+
+CREATE PROCEDURE pgft.build_matrix(
+    project_name text,
+    workers integer DEFAULT 4,
+    batch_size bigint DEFAULT 10000,
+    restart boolean DEFAULT false
+) LANGUAGE plpgsql AS $proc$
+#variable_conflict use_variable
+DECLARE
+    v_project text := project_name;
+    v_batch integer;
+    v_done bigint;
+    v_total bigint;
+    v_rows bigint;
+    v_start timestamptz := clock_timestamp();
+    v_last timestamptz := clock_timestamp();
+BEGIN
+    IF workers < 1 THEN
+        RAISE EXCEPTION 'build_matrix: workers must be at least 1, got %', workers;
+    END IF;
+    PERFORM pgft._build_prepare(v_project, batch_size, restart);
+    COMMIT;
+    PERFORM pgft._build_launch(v_project, workers - 1);
+    LOOP
+        v_batch := pgft._build_next(v_project, false);
+        COMMIT;
+        EXIT WHEN EXISTS (SELECT 1 FROM pgft.build_jobs j
+                          WHERE j.project_name = v_project AND j.status = 'failed');
+        IF v_batch IS NULL THEN
+            -- none left to take: wait for the ones workers are building
+            EXIT WHEN NOT EXISTS (SELECT 1 FROM pgft.build_batches b
+                                  WHERE b.project_name = v_project AND b.status = 'pending');
+            PERFORM pg_sleep(0.2);
+        END IF;
+        IF clock_timestamp() - v_last > interval '5 seconds' THEN
+            SELECT count(*) FILTER (WHERE b.status = 'done'), count(*), coalesce(sum(b.row_count), 0)
+            INTO v_done, v_total, v_rows
+            FROM pgft.build_batches b WHERE b.project_name = v_project;
+            RAISE NOTICE 'pg_feature: % of % batches, % rows (% rows/s)', v_done, v_total, v_rows,
+                round(v_rows / greatest(extract(epoch FROM clock_timestamp() - v_start), 0.001));
+            v_last := clock_timestamp();
+        END IF;
+    END LOOP;
+    -- committed first, so build_status shows it while pruning runs
+    UPDATE pgft.build_jobs j SET phase = 'finishing', phase_since = clock_timestamp()
+    WHERE j.project_name = v_project AND j.status = 'running';
+    COMMIT;
+    PERFORM pgft._build_finish(v_project);
+END
+$proc$;
+
+-- Record an error of start_build's coordinator on the job (it has no
+-- session to raise it in)
+CREATE FUNCTION pgft._build_fail(p_project text, p_error text)
+RETURNS void LANGUAGE sql AS $fn$
+    INSERT INTO pgft.build_jobs (project_name, status, batch_sql, search_path, batch_size,
+                                 n_batches, error, finished_at)
+    VALUES (p_project, 'failed', '', current_setting('search_path'), 0, 0, p_error,
+            clock_timestamp())
+    ON CONFLICT (project_name) DO UPDATE
+    SET status = 'failed', error = EXCLUDED.error, finished_at = EXCLUDED.finished_at;
+$fn$;
+
+CREATE FUNCTION pgft._build_running_step_recorded(p_project text)
+RETURNS text LANGUAGE plpgsql AS $fn$
+BEGIN
+    RETURN pgft._build_running_step(p_project);
+EXCEPTION WHEN OTHERS THEN
+    PERFORM pgft._build_fail(p_project, SQLERRM);
+    RETURN 'stop';
+END
+$fn$;
+
+CREATE FUNCTION pgft._build_finish_recorded(p_project text)
+RETURNS void LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM pgft._build_finish(p_project);
+EXCEPTION WHEN OTHERS THEN
+    PERFORM pgft._build_fail(p_project, SQLERRM);
+END
+$fn$;
+
+-- Where a build is: 'running', 'stopped' (its coordinator is gone: cancelled
+-- CALL or stop_build; start_build or CALL again resumes), 'failed', 'done'
+CREATE FUNCTION pgft.build_status(p_project text DEFAULT NULL)
+RETURNS TABLE (
+    project_name text, status text, phase text, batches_done bigint, batches_total integer,
+    rows_built bigint, rows_per_second numeric, elapsed interval, eta interval,
+    active_builders bigint, error text
+) LANGUAGE sql AS $fn$
+SELECT j.project_name,
+       CASE WHEN j.status = 'running' AND NOT EXISTS (
+                SELECT 1 FROM pg_stat_activity a
+                WHERE a.pid = j.coordinator_pid
+                  AND (j.coordinator_start IS NULL
+                       OR (a.state = 'active' AND a.query_start = j.coordinator_start)))
+            THEN 'stopped' ELSE j.status END,
+       j.phase, b.done, j.n_batches, b.rows_built,
+       -- rate and time left of the batches phase
+       round(((CASE WHEN j.phase = 'batches' THEN b.rows_now ELSE b.rows_built END)
+             / greatest(extract(epoch FROM
+             CASE WHEN j.phase = 'batches' THEN clock_timestamp() - j.phase_since
+                  ELSE coalesce(j.finished_at, clock_timestamp()) - j.started_at END),
+             0.001))::numeric, 1),
+       coalesce(j.finished_at, clock_timestamp()) - j.started_at,
+       CASE WHEN j.status = 'running' AND j.phase = 'batches' AND b.done_now > 0
+            THEN (clock_timestamp() - j.phase_since) / b.done_now * (j.n_batches - b.done) END,
+       CASE WHEN j.status = 'running' THEN
+           -- the background processes building it (application_name), and
+           -- the session of a CALL build_matrix
+           (SELECT count(*) FROM pg_stat_activity a
+            WHERE a.application_name = 'pg_feature build: ' || j.project_name)
+           + (SELECT count(*) FROM pg_stat_activity a
+              WHERE j.coordinator_start IS NOT NULL AND a.pid = j.coordinator_pid
+                AND a.state = 'active' AND a.query_start = j.coordinator_start)
+       ELSE 0 END,
+       j.error
+FROM pgft.build_jobs j
+CROSS JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE bb.status = 'done') AS done,
+           coalesce(sum(bb.row_count), 0)::bigint AS rows_built,
+           -- since the batches phase started (a resumed build's earlier batches
+           -- do not count toward its rate)
+           count(*) FILTER (WHERE bb.status = 'done' AND bb.finished_at >= j.phase_since)
+               AS done_now,
+           coalesce(sum(bb.row_count) FILTER (WHERE bb.finished_at >= j.phase_since), 0)
+               AS rows_now
+    FROM pgft.build_batches bb WHERE bb.project_name = j.project_name
+) b
+WHERE p_project IS NULL OR j.project_name = p_project
+ORDER BY j.project_name
+$fn$;
+
+-- Stop a background build now (its batches in progress roll back); start_build resumes
+CREATE FUNCTION pgft.stop_build(p_project text)
+RETURNS boolean LANGUAGE sql AS $fn$
+    SELECT coalesce(bool_or(pg_terminate_backend(j.coordinator_pid)), false)
+    FROM pgft.build_jobs j
+    WHERE j.project_name = p_project AND j.status = 'running' AND j.coordinator_start IS NULL;
+$fn$;
+"#,
+    name = "build_matrix_sql",
+    requires = [
+        _build_prepare,
+        _build_launch,
+        _build_finish,
+        _build_running_step
+    ],
+);
 
 /// Generate evenly-spaced cutoff times for time-series feature engineering
 ///
@@ -1088,16 +1518,19 @@ mod tests {
             "_train view should not have cutoff_time column"
         );
 
-        // Verify main output is a materialized view (not a table)
-        let is_matview = Spi::get_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_matviews WHERE matviewname = 'test_features')",
+        // The matrix is a table (0.5.0 made a materialized view)
+        let kind = Spi::get_one::<String>(
+            "SELECT relkind::text FROM pg_class WHERE oid = 'test_features'::regclass",
         )
-        .unwrap()
-        .unwrap_or(false);
-        assert!(is_matview, "test_features should be a materialized view");
+        .unwrap();
+        assert_eq!(
+            kind.as_deref(),
+            Some("r"),
+            "test_features should be a table"
+        );
 
         // Clean up
-        Spi::run("DROP MATERIALIZED VIEW IF EXISTS test_features CASCADE").unwrap();
+        Spi::run("DROP TABLE IF EXISTS test_features CASCADE").unwrap();
         Spi::run("DROP VIEW IF EXISTS test_features_train CASCADE").unwrap();
         Spi::run("DROP VIEW IF EXISTS test_features_live CASCADE").unwrap();
         Spi::run("DROP TABLE IF EXISTS test_cutoffs CASCADE").unwrap();
@@ -1141,6 +1574,358 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// The shop with monthly cutoffs for every customer, and a reference matrix
+    /// `{p}_ref` built the usual way (one batch)
+    fn setup_build(p: &str) {
+        setup_shop(p);
+        Spi::run(&format!(
+            "SELECT pgft.make_temporal_cutoffs('{p}_customers', 'id', '2024-01-01', '1 month',
+                                               '{p}_cutoffs', num_windows := 4);
+             SELECT * FROM pgft.synthesize_features('{p}_ref', '{p}_customers', 'id',
+                cutoff_times_table := '{p}_cutoffs', windows := ARRAY['30 days'], max_depth := 2);"
+        ))
+        .unwrap();
+    }
+
+    /// Rows of `a` not in `b`, and of `b` not in `a`
+    fn differing_rows(a: &str, b: &str) -> i64 {
+        count(&format!(
+            "SELECT (SELECT COUNT(*) FROM (TABLE {a} EXCEPT ALL TABLE {b}) x)
+                  + (SELECT COUNT(*) FROM (TABLE {b} EXCEPT ALL TABLE {a}) y)"
+        ))
+    }
+
+    /// Take batches in this transaction until none is left
+    fn run_batches(project: &str) -> i64 {
+        let mut n = 0;
+        while Spi::get_one::<i32>(&format!("SELECT pgft._build_next('{project}')"))
+            .unwrap()
+            .is_some()
+        {
+            n += 1;
+        }
+        n
+    }
+
+    /// build => false defines the features and creates the empty matrix and
+    /// its views; building it in batches gives the matrix built in one
+    #[pg_test]
+    fn test_deferred_build_in_batches_matches_one_batch() {
+        setup_build("bb");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bb_proj', 'bb_customers', 'id',
+                cutoff_times_table := 'bb_cutoffs', windows := ARRAY['30 days'], max_depth := 2,
+                output_name := 'bb_deferred', build := false)",
+        )
+        .unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM bb_deferred"), 0);
+        assert!(exists("bb_deferred_train") && exists("bb_deferred_live"));
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'bb_proj'"),
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'bb_ref'")
+        );
+
+        Spi::run("SELECT pgft._build_prepare('bb_proj', 5, false)").unwrap();
+        let batches = count("SELECT n_batches FROM pgft.build_jobs WHERE project_name = 'bb_proj'");
+        let status = |col: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT {col}::text FROM pgft.build_status('bb_proj')"
+            ))
+            .unwrap()
+            .unwrap_or_default()
+        };
+        assert_eq!(status("status"), "running");
+        assert_eq!(status("phase"), "batches");
+        assert_eq!(status("batches_done"), "0");
+        assert_eq!(status("batches_total"), batches.to_string());
+        assert_eq!(batches, count("SELECT (COUNT(*) + 4) / 5 FROM bb_cutoffs"));
+        assert_eq!(run_batches("bb_proj"), batches);
+        Spi::run("SELECT pgft._build_finish('bb_proj')").unwrap();
+        assert_eq!(status("status"), "done");
+        assert_eq!(status("phase"), "done");
+        assert_eq!(
+            status("rows_built"),
+            count("SELECT COUNT(*) FROM bb_ref").to_string()
+        );
+        assert!(status("eta").is_empty(), "no time left once done");
+
+        assert_eq!(differing_rows("bb_deferred", "bb_ref"), 0);
+        assert_eq!(
+            count("SELECT row_count FROM pgft.feature_matrices WHERE project_name = 'bb_proj'"),
+            count("SELECT COUNT(*) FROM bb_ref")
+        );
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT status FROM pgft.build_jobs WHERE project_name = 'bb_proj'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("done")
+        );
+        assert!(!exists("pgft._work_bb_proj"), "the work list is dropped");
+    }
+
+    /// A failing batch is recorded with its error and fails the build; the
+    /// next build resumes: done batches are kept, the failed one is redone
+    #[pg_test]
+    fn test_failed_batch_is_reported_and_resumed() {
+        setup_build("bf");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bf_proj', 'bf_customers', 'id',
+                cutoff_times_table := 'bf_cutoffs', windows := ARRAY['30 days'], max_depth := 2,
+                output_name := 'bf_matrix', build := false);
+             SELECT pgft._build_prepare('bf_proj', 4, false);
+             SELECT pgft._build_next('bf_proj');",
+        )
+        .unwrap();
+        let kept = count("SELECT COUNT(*) FROM bf_matrix");
+        assert!(kept > 0);
+        // break the batch SQL: the next batch fails
+        Spi::run(
+            "UPDATE pgft.build_jobs SET batch_sql = 'INSERT INTO bf_matrix (id) SELECT 1 / ($1 - $1)'
+             WHERE project_name = 'bf_proj';
+             SELECT pgft._build_next('bf_proj');",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT error FROM pgft.build_jobs WHERE project_name = 'bf_proj'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("batch 1: division by zero")
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM pgft.build_batches WHERE project_name = 'bf_proj' AND status = 'failed'"), 1);
+        // a failed job hands out no more batches
+        assert!(Spi::get_one::<i32>("SELECT pgft._build_next('bf_proj')")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            count("SELECT COUNT(*) FROM bf_matrix"),
+            kept,
+            "the failed batch left nothing"
+        );
+
+        // resume: the stored SQL is planned again, the failed batch is pending
+        Spi::run("SELECT pgft._build_prepare('bf_proj', 4, false)").unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM bf_matrix"),
+            kept,
+            "done batches are kept"
+        );
+        run_batches("bf_proj");
+        Spi::run("SELECT pgft._build_finish('bf_proj')").unwrap();
+        assert_eq!(differing_rows("bf_matrix", "bf_ref"), 0);
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "division by zero")]
+    fn test_finish_raises_the_failed_batch() {
+        setup_build("bg");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bg_proj', 'bg_customers', 'id',
+                cutoff_times_table := 'bg_cutoffs', output_name := 'bg_matrix', build := false);
+             SELECT pgft._build_prepare('bg_proj', 4, false);
+             UPDATE pgft.build_jobs SET batch_sql = 'SELECT 1 / ($1 - $1)' WHERE project_name = 'bg_proj';
+             SELECT pgft._build_next('bg_proj');
+             SELECT pgft._build_finish('bg_proj');",
+        )
+        .unwrap();
+    }
+
+    /// A feature that can no longer be generated (its column is gone) stops
+    /// the build instead of building other features than defined
+    #[pg_test]
+    #[should_panic(expected = "run synthesize_features again")]
+    fn test_build_refuses_features_that_changed() {
+        setup_build("bs");
+        Spi::run(
+            "ALTER TABLE bs_orders DROP COLUMN amount CASCADE;
+             SELECT pgft._build_prepare('bs_ref', 4, false);",
+        )
+        .unwrap();
+    }
+
+    /// start_build's coordinator records a failing finish on the job, where
+    /// build_status shows it (it has no session to raise it in)
+    #[pg_test]
+    fn test_background_failure_is_in_the_status() {
+        setup_build("be");
+        Spi::run(
+            "SELECT pgft._build_prepare('be_ref', 4, false);
+             UPDATE pgft.build_jobs SET batch_sql = 'SELECT 1 / ($1 - $1)' WHERE project_name = 'be_ref';
+             SELECT pgft._build_next('be_ref');
+             SELECT pgft._build_finish_recorded('be_ref');",
+        )
+        .unwrap();
+        let (status, error) =
+            Spi::get_two::<String, String>("SELECT status, error FROM pgft.build_status('be_ref')")
+                .unwrap();
+        assert_eq!(status.as_deref(), Some("failed"));
+        assert!(error.unwrap_or_default().contains("division by zero"));
+    }
+
+    /// Defining a project again clears its old build: its batches and status
+    /// were of the previous definition
+    #[pg_test]
+    fn test_synthesize_again_clears_the_old_build() {
+        setup_build("br");
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.build_jobs WHERE project_name = 'br_ref'"),
+            1
+        );
+        Spi::run(
+            "SELECT pgft._build_prepare('br_ref', 4, false);
+             SELECT * FROM pgft.synthesize_features('br_ref', 'br_customers', 'id',
+                cutoff_times_table := 'br_cutoffs', max_depth := 1, if_exists := 'replace',
+                build := false);",
+        )
+        .unwrap();
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.build_jobs WHERE project_name = 'br_ref'"),
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pgft.build_batches WHERE project_name = 'br_ref'"),
+            0
+        );
+        assert!(!exists("pgft._work_br_ref"));
+    }
+
+    /// A build whose CALL is no longer running is 'stopped', and resumable
+    #[pg_test]
+    fn test_build_without_its_coordinator_is_stopped() {
+        setup_build("bo");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bo_proj', 'bo_customers', 'id',
+                cutoff_times_table := 'bo_cutoffs', output_name := 'bo_matrix', build := false);
+             SELECT pgft._build_prepare('bo_proj', 4, false);
+             UPDATE pgft.build_jobs SET coordinator_pid = -1 WHERE project_name = 'bo_proj';",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<String>("SELECT status FROM pgft.build_status('bo_proj')")
+                .unwrap()
+                .as_deref(),
+            Some("stopped")
+        );
+    }
+
+    /// Workers stop unless the CALL that started them is still running: a
+    /// worker's request outside a CALL gets no batch
+    #[pg_test]
+    fn test_worker_gets_nothing_without_a_running_call() {
+        setup_build("bw");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bw_proj', 'bw_customers', 'id',
+                cutoff_times_table := 'bw_cutoffs', output_name := 'bw_matrix', build := false);
+             UPDATE pgft.build_jobs SET coordinator_start = now() - interval '1 hour'
+             WHERE project_name = 'bw_proj';",
+        )
+        .unwrap();
+        Spi::run("SELECT pgft._build_prepare('bw_proj', 4, false)").unwrap();
+        Spi::run(
+            "UPDATE pgft.build_jobs SET coordinator_start = now() - interval '1 hour'
+             WHERE project_name = 'bw_proj'",
+        )
+        .unwrap();
+        assert!(
+            Spi::get_one::<i32>("SELECT pgft._build_next('bw_proj', true)")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Spi::get_one::<i32>("SELECT pgft._build_next('bw_proj', false)")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// A 0.5.0 matrix (a materialized view) is replaced by a table
+    #[pg_test]
+    fn test_replace_drops_an_old_materialized_view() {
+        setup_shop("mv");
+        Spi::run(
+            "CREATE MATERIALIZED VIEW mv_matrix AS SELECT 1 AS id;
+             SELECT * FROM pgft.synthesize_features('mv_proj', 'mv_customers', 'id',
+                output_name := 'mv_matrix', if_exists := 'replace', max_depth := 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT relkind::text FROM pg_class WHERE oid = 'mv_matrix'::regclass"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("r")
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM mv_matrix"), 3);
+    }
+
+    /// The pruning statistics the batches record combine into what one pass
+    /// over the whole matrix gives (constant or not, and the row hash)
+    #[pg_test]
+    fn test_batch_statistics_match_the_matrix() {
+        setup_build("bt");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bt_proj', 'bt_customers', 'id',
+                cutoff_times_table := 'bt_cutoffs', windows := ARRAY['30 days'], max_depth := 2,
+                prune := true, output_name := 'bt_matrix', build := false);
+             SELECT pgft._build_prepare('bt_proj', 3, false);",
+        )
+        .unwrap();
+        run_batches("bt_proj");
+        let (_, plan) = crate::build::defined_plan("bt_proj").unwrap();
+        let from_batches = crate::build::batch_stats("bt_proj", plan.features.len())
+            .unwrap()
+            .expect("every batch recorded statistics");
+        let from_matrix = crate::dfs::matrix_stats(
+            &plan.output,
+            &plan.target_id,
+            plan.per_entity(),
+            &plan.features,
+        )
+        .unwrap();
+        let constant = |s: &[(i64, i64)]| s.iter().map(|(d, h)| (*d <= 1, *h)).collect::<Vec<_>>();
+        assert_eq!(constant(&from_batches), constant(&from_matrix));
+        assert!(
+            from_batches.iter().any(|(d, _)| *d <= 1),
+            "the fixture has constant features"
+        );
+    }
+
+    /// Pruning after a deferred build drops columns (nothing is recomputed)
+    /// and recreates the views
+    #[pg_test]
+    fn test_deferred_build_prunes_by_dropping_columns() {
+        setup_build("bp");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features('bp_proj', 'bp_customers', 'id',
+                cutoff_times_table := 'bp_cutoffs', windows := ARRAY['30 days'], max_depth := 2,
+                prune := true, output_name := 'bp_matrix', build := false);",
+        )
+        .unwrap();
+        let defined =
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'bp_proj'");
+        crate::build::build_in_transaction("bp_proj").unwrap();
+        let kept =
+            count("SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'bp_proj'");
+        assert!(kept < defined, "{kept} of {defined}");
+        let columns = |rel: &str| {
+            count(&format!(
+                "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = '{rel}'::regclass
+                 AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('id', 'cutoff_time')"
+            ))
+        };
+        assert_eq!(columns("bp_matrix"), kept);
+        assert_eq!(columns("bp_matrix_train"), kept);
+        assert_eq!(columns("bp_matrix_live"), kept);
+        assert_eq!(
+            count("SELECT feature_count FROM pgft.feature_matrices WHERE project_name = 'bp_proj'"),
+            kept
+        );
+    }
+
     /// #168: with cutoff_interval the matrix reads the generated cutoffs table;
     /// dropping that table (CASCADE) took the matrix and _train with it
     #[pg_test]
@@ -1157,8 +1942,11 @@ mod tests {
         assert!(exists("ac_features_train"), "_train dropped");
         assert!(exists("ac_features_live"));
         assert!(exists("pgft._cutoffs_ac_proj"));
-        assert!(count("SELECT COUNT(*) FROM ac_features") > 0);
-        Spi::run("REFRESH MATERIALIZED VIEW ac_features").unwrap();
+        let rows = count("SELECT COUNT(*) FROM ac_features");
+        assert!(rows > 0);
+        // rebuilt from the kept cutoffs (what REFRESH MATERIALIZED VIEW did)
+        crate::build::build_in_transaction("ac_proj").unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM ac_features"), rows);
         assert_eq!(
             Spi::get_one::<String>(
                 "SELECT cutoff_times_table FROM pgft.feature_matrices WHERE project_name = 'ac_proj'"
@@ -1653,6 +2441,78 @@ mod tests {
         );
     }
 
+    /// keep_features keeps the named features (and what a kept window ratio
+    /// divides): the others' columns leave the matrix and its views, the
+    /// kept values stay, and the definitions (what a build computes) follow
+    #[pg_test]
+    fn test_keep_features_keeps_the_named_and_what_they_need() {
+        setup_shop("kf");
+        Spi::run(
+            "CREATE TABLE kf_cutoffs AS SELECT id, '2100-01-01'::timestamptz AS cutoff_time FROM kf_customers;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'kf_proj', target_table := 'kf_customers', target_id := 'id',
+                cutoff_times_table := 'kf_cutoffs',
+                agg_primitives := ARRAY['count', 'sum', 'mean'], trans_primitives := ARRAY[]::text[],
+                windows := ARRAY['30 days', '365 days'], window_ratios := true,
+                max_depth := 1, output_name := 'kf_features');
+             CREATE TEMP TABLE kf_before AS SELECT * FROM kf_features;",
+        )
+        .unwrap();
+        let ratio = "kf_orders_COUNT_30d_PER_365d";
+        let kept = Spi::get_one::<i32>(&format!(
+            "SELECT pgft.keep_features('kf_proj', ARRAY['kf_orders_SUM_amount', '{ratio}'])"
+        ))
+        .unwrap();
+        // the ratio brings the two windowed counts it divides
+        assert_eq!(kept, Some(4));
+        let defined = |q: &str| {
+            count(&format!(
+                "SELECT COUNT(*) FROM pgft.feature_definitions WHERE project_name = 'kf_proj' {q}"
+            ))
+        };
+        assert_eq!(defined(""), 4);
+        assert_eq!(
+            defined("AND feature_name IN ('kf_orders_COUNT_30d', 'kf_orders_COUNT_365d')"),
+            2
+        );
+        assert!(!exists_column("kf_features", "kf_orders_MEAN_amount"));
+        assert!(!exists_column("kf_features", "kf_orders_COUNT"));
+        assert!(!exists_column("kf_features_train", "kf_orders_MEAN_amount"));
+        assert!(exists_column("kf_features_train", ratio));
+        assert_eq!(
+            count("SELECT feature_count::bigint FROM pgft.feature_matrices WHERE project_name = 'kf_proj'"),
+            4
+        );
+        // nothing recomputed: the kept columns hold the values they had
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM (SELECT id, \"kf_orders_SUM_amount\", \"{ratio}\" FROM kf_before
+                 EXCEPT SELECT id, \"kf_orders_SUM_amount\", \"{ratio}\" FROM kf_features) d"
+            )),
+            0
+        );
+    }
+
+    #[pg_test(
+        error = "keep_features: Invalid parameter: not features of 'kn_proj': nope, gone; see pgft.list_features('kn_proj')"
+    )]
+    fn test_keep_features_names_unknown_features() {
+        setup_shop("kn");
+        Spi::run(
+            "SELECT * FROM pgft.synthesize_features(
+                project_name := 'kn_proj', target_table := 'kn_customers', target_id := 'id',
+                agg_primitives := ARRAY['count'], trans_primitives := ARRAY[]::text[],
+                max_depth := 1, output_name := 'kn_features', build := false);
+             SELECT pgft.keep_features('kn_proj', ARRAY['kn_orders_COUNT', 'nope', 'gone'])",
+        )
+        .unwrap();
+    }
+
+    #[pg_test(error = "keep_features: Invalid parameter: keep_features needs at least one feature")]
+    fn test_keep_features_needs_a_feature() {
+        Spi::run("SELECT pgft.keep_features('nobody', ARRAY[]::text[])").unwrap();
+    }
+
     /// Without prune, the same call keeps everything
     #[pg_test]
     fn test_prune_is_off_by_default() {
@@ -2031,7 +2891,7 @@ mod tests {
                 )),
                 count(&format!(
                     "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = 'ao_{name}_features'::regclass
-                     AND attnum > 0 AND attname NOT IN ('id', 'cutoff_time')"
+                     AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('id', 'cutoff_time')"
                 )),
                 "{name}"
             );
@@ -2053,6 +2913,387 @@ mod tests {
         }
         assert!(count("SELECT COUNT(*) FROM ao_table_features_live") > 0);
         assert!(count("SELECT COUNT(*) FROM ao_auto_features_live") > 0);
+    }
+
+    /// An event log with what makes running aggregations hard: three events
+    /// per timestamp (ties within and across accounts), events without an
+    /// account, NULL amounts, a boolean, a pinned category, a float column
+    fn setup_running(p: &str, time_type: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {p}_accounts (id INT PRIMARY KEY);
+             CREATE TABLE {p}_events (id INT PRIMARY KEY, account_id INT REFERENCES {p}_accounts(id),
+                                      device TEXT, kind TEXT, flagged BOOLEAN, amount NUMERIC,
+                                      score FLOAT8, ts {time_type});
+             INSERT INTO {p}_accounts SELECT a FROM generate_series(1, 6) a;
+             INSERT INTO {p}_events
+               SELECT g, CASE WHEN g % 37 = 0 THEN NULL ELSE 1 + g % 6 END,
+                      CASE WHEN g % 9 = 0 THEN NULL ELSE 'd' || (g * 7 % 5) END,
+                      CASE WHEN g % 4 = 0 THEN 'refund' ELSE 'buy' END, g % 3 = 0,
+                      CASE WHEN g % 11 = 0 THEN NULL ELSE g * 13 % 97 END, (g * 17 % 89) / 7.0,
+                      ('2024-01-01'::timestamptz + (g / 3) * interval '7 hours')::{time_type}
+               FROM generate_series(1, 300) g;
+             SELECT pgft.add_relationship('{p}_accounts', 'id', '{p}_events', 'account_id');
+             SELECT pgft.set_interesting_values('{p}_events', 'kind', ARRAY['refund']);
+             CREATE TABLE {p}_cutoffs AS SELECT id, ts::timestamptz AS cutoff_time FROM {p}_events;"
+        ))
+        .unwrap();
+    }
+
+    /// Build the project with running aggregations off and on; every feature
+    /// must agree (std to 1e-9 relative), and the second build must use them
+    fn assert_running_matches_lateral(p: &str, args: &str) {
+        let synth = |name: &str, running: bool| {
+            Spi::run(&format!(
+                "SET LOCAL pg_feature.running_aggregates = {running};
+                 SELECT * FROM pgft.synthesize_features('{name}', '{p}_events', 'id',
+                    cutoff_times_table := '{p}_cutoffs', output_name := '{name}', {args});"
+            ))
+            .unwrap();
+        };
+        synth(&format!("{p}_lat"), false);
+        synth(&format!("{p}_run"), true);
+        // build_in_transaction stored the batch SQL of each
+        let sql_of = |name: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT batch_sql FROM pgft.build_jobs WHERE project_name = '{name}'"
+            ))
+            .unwrap()
+            .unwrap_or_default()
+        };
+        // a build computes running groups once into pgft._run_<project>_g<n>
+        assert!(
+            !sql_of(&format!("{p}_lat")).contains("_run_"),
+            "lateral build used running tables"
+        );
+        let run_sql = sql_of(&format!("{p}_run"));
+        assert!(
+            run_sql.contains(&format!("pgft._run_{p}_run_g")),
+            "running build did not: {}",
+            run_sql
+                .lines()
+                .filter(|l| l.contains("JOIN"))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM pg_class WHERE relname LIKE '\\_run\\_{p}%'"
+            )),
+            0,
+            "the running tables are dropped with the build"
+        );
+        let cols: Vec<String> = Spi::connect(|c| {
+            c.select(
+                &format!(
+                    "SELECT attname::text FROM pg_attribute WHERE attrelid = '{p}_lat'::regclass
+                     AND attnum > 0 AND NOT attisdropped AND attname NOT IN ('id', 'cutoff_time')
+                     ORDER BY attnum"
+                ),
+                None,
+                &[],
+            )
+            .unwrap()
+            .map(|r| r.get::<String>(1).unwrap().unwrap())
+            .collect()
+        });
+        assert!(cols.len() > 20, "{} features", cols.len());
+        // novelty counts (with NULL values in the fixture) are covered
+        assert!(
+            cols.iter().any(|c| c.contains("COUNT_SAME_device")),
+            "no novelty counts: {cols:?}"
+        );
+        assert_eq!(
+            count(&format!("SELECT COUNT(*) FROM {p}_run")),
+            count(&format!("SELECT COUNT(*) FROM {p}_lat"))
+        );
+        for c in &cols {
+            let q = quote_ident(c);
+            let bad = count(&format!(
+                "SELECT COUNT(*) FROM {p}_lat a JOIN {p}_run b USING (id)
+                 WHERE NOT ((a.{q} IS NULL AND b.{q} IS NULL)
+                     OR abs(a.{q}::numeric - b.{q}::numeric) <= 1e-9 * greatest(1, abs(a.{q}::numeric)))"
+            ));
+            assert_eq!(bad, 0, "{c}: {bad} rows differ");
+        }
+    }
+
+    fn quote_ident(s: &str) -> String {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+
+    const RUNNING_ARGS: &str = "agg_primitives := ARRAY['count', 'sum', 'mean', 'std', 'min', 'max',
+            'num_unique', 'percent_true', 'time_since_last', 'time_since_first', 'avg_time_between'],
+        trans_primitives := ARRAY[]::text[], windows := ARRAY['1 day', '30 hours'], max_depth := 2,
+        parents := true, deviations := true, novelty_columns := ARRAY['device', 'kind'],
+        max_interesting_values := 2, where_primitives := ARRAY['count', 'sum', 'max', 'num_unique']";
+
+    #[pg_test]
+    fn test_running_aggregations_match_lateral() {
+        setup_running("ra", "timestamptz");
+        Spi::run("SELECT pgft.set_time_index('ra_events', 'ts')").unwrap();
+        assert_running_matches_lateral("ra", RUNNING_ARGS);
+    }
+
+    #[pg_test]
+    fn test_running_aggregations_match_lateral_with_known_after() {
+        setup_running("rk", "timestamptz");
+        Spi::run("SELECT pgft.set_time_index('rk_events', 'ts', known_after => '10 hours')")
+            .unwrap();
+        assert_running_matches_lateral("rk", RUNNING_ARGS);
+    }
+
+    #[pg_test]
+    fn test_running_aggregations_match_lateral_on_dates() {
+        setup_running("rd", "date");
+        Spi::run("SELECT pgft.set_time_index('rd_events', 'ts')").unwrap();
+        assert_running_matches_lateral("rd", RUNNING_ARGS);
+    }
+
+    /// A child table without an index on its parent key gets the statement
+    /// that adds one (the per-row subqueries and `_live` scan it otherwise);
+    /// with the index, nothing
+    #[pg_test]
+    fn test_missing_indexes_are_named() {
+        setup_running("mi", "timestamptz");
+        Spi::run(
+            "SELECT pgft.set_time_index('mi_events', 'ts');
+             SELECT * FROM pgft.synthesize_features('mi_proj', 'mi_events', 'id',
+                cutoff_times_table := 'mi_cutoffs', parents := true,
+                agg_primitives := ARRAY['count'], build := false);",
+        )
+        .unwrap();
+        let (_, plan) = crate::build::defined_plan("mi_proj").unwrap();
+        assert_eq!(
+            crate::dfs::missing_indexes(&plan).unwrap(),
+            vec!["CREATE INDEX ON public.mi_events (account_id, ts)".to_string()]
+        );
+        Spi::run("CREATE INDEX ON mi_events (account_id)").unwrap();
+        assert!(crate::dfs::missing_indexes(&plan).unwrap().is_empty());
+    }
+
+    /// Running aggregations for a few of the events (cutoffs for a tenth):
+    /// the groups read only those events' partitions, with the same values
+    #[pg_test]
+    fn test_running_aggregations_match_lateral_for_some_events() {
+        setup_running("rs", "timestamptz");
+        Spi::run(
+            "SELECT pgft.set_time_index('rs_events', 'ts');
+             DELETE FROM rs_cutoffs WHERE id % 10 <> 3;",
+        )
+        .unwrap();
+        assert_running_matches_lateral("rs", RUNNING_ARGS);
+    }
+
+    /// The DuckDB engine computes the same matrix as Postgres: build the
+    /// project on Postgres, export it with DuckDB, read the Arrow file back
+    /// and compare every value (1e-9 relative)
+    fn assert_duckdb_matches_postgres(p: &str, args: &str) {
+        Spi::run(&format!(
+            "SELECT * FROM pgft.synthesize_features('{p}_pg', '{p}_events', 'id',
+                cutoff_times_table := '{p}_cutoffs', output_name := '{p}_pg', {args});"
+        ))
+        .unwrap();
+        let path = Spi::get_one::<String>(&format!(
+            "SELECT pgft.export_matrix('{p}_pg', export_columns => ARRAY['amount', 'kind'])"
+        ))
+        .unwrap()
+        .unwrap();
+        // the file: the matrix's columns, then the export columns
+        let file = std::fs::File::open(&path).unwrap();
+        let reader = arrow::ipc::reader::FileReader::try_new(file, None).unwrap();
+        let schema = reader.schema();
+        let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let cols: Vec<String> = Spi::connect(|c| {
+            c.select(
+                &format!(
+                    "SELECT attname::text FROM pg_attribute WHERE attrelid = '{p}_pg'::regclass
+                     AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
+                ),
+                None,
+                &[],
+            )
+            .unwrap()
+            .map(|r| r.get::<String>(1).unwrap().unwrap())
+            .collect()
+        });
+        assert!(cols.len() > 20, "{} columns", cols.len());
+        let mut want = cols.clone();
+        want.extend(["amount".to_string(), "kind".to_string()]);
+        assert_eq!(names, want);
+        let batches: Vec<arrow::record_batch::RecordBatch> = reader.map(|b| b.unwrap()).collect();
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows as i64, count(&format!("SELECT COUNT(*) FROM {p}_pg")));
+        // load the file into Postgres to compare in SQL: one VALUES row per row
+        let cast = |v: &dyn arrow::array::Array, i: usize| -> String {
+            if v.is_null(i) {
+                return "NULL".to_string();
+            }
+            // timestamps as microseconds since the epoch (the zone name DuckDB
+            // gives them is not one arrow's formatter knows)
+            if let Some(ts) = v
+                .as_any()
+                .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+            {
+                return format!("'{}'", ts.value(i));
+            }
+            let s = arrow::util::display::ArrayFormatter::try_new(v, &Default::default())
+                .unwrap()
+                .value(i)
+                .to_string();
+            format!("'{}'", s.replace('\'', "''"))
+        };
+        let defs: Vec<String> = names
+            .iter()
+            .map(|n| format!("{} text", quote_ident(n)))
+            .collect();
+        Spi::run(&format!("CREATE TABLE {p}_duck ({})", defs.join(", "))).unwrap();
+        for b in &batches {
+            for chunk in (0..b.num_rows()).collect::<Vec<_>>().chunks(500) {
+                let values: Vec<String> = chunk
+                    .iter()
+                    .map(|&i| {
+                        let row: Vec<String> =
+                            b.columns().iter().map(|c| cast(c.as_ref(), i)).collect();
+                        format!("({})", row.join(", "))
+                    })
+                    .collect();
+                Spi::run(&format!(
+                    "INSERT INTO {p}_duck VALUES {}",
+                    values.join(", ")
+                ))
+                .unwrap();
+            }
+        }
+        for c in cols.iter().filter(|c| *c != "id") {
+            let q = quote_ident(c);
+            let expr = if c == "cutoff_time" {
+                format!("(a.{q} = to_timestamp(b.{q}::numeric / 1000000))")
+            } else {
+                format!(
+                    "abs(a.{q}::numeric - b.{q}::numeric) <= 1e-9 * greatest(1, abs(a.{q}::numeric))"
+                )
+            };
+            let bad = count(&format!(
+                "SELECT COUNT(*) FROM {p}_pg a JOIN {p}_duck b ON b.id::int = a.id
+                 WHERE NOT ((a.{q} IS NULL AND b.{q} IS NULL) OR {expr})"
+            ));
+            assert_eq!(bad, 0, "{c}: {bad} rows differ");
+        }
+        let bad = count(&format!(
+            "SELECT COUNT(*) FROM {p}_events e JOIN {p}_duck b ON b.id::int = e.id
+             WHERE b.amount::numeric IS DISTINCT FROM e.amount OR b.kind IS DISTINCT FROM e.kind"
+        ));
+        assert_eq!(bad, 0, "export columns differ");
+    }
+
+    #[pg_test]
+    fn test_duckdb_matches_postgres() {
+        setup_running("dk", "timestamptz");
+        Spi::run("SELECT pgft.set_time_index('dk_events', 'ts')").unwrap();
+        assert_duckdb_matches_postgres("dk", RUNNING_ARGS);
+    }
+
+    #[pg_test]
+    fn test_duckdb_matches_postgres_with_known_after() {
+        setup_running("dka", "timestamptz");
+        Spi::run("SELECT pgft.set_time_index('dka_events', 'ts', known_after => '10 hours')")
+            .unwrap();
+        assert_duckdb_matches_postgres("dka", RUNNING_ARGS);
+    }
+
+    #[pg_test]
+    fn test_duckdb_matches_postgres_on_dates() {
+        setup_running("dkd", "date");
+        Spi::run("SELECT pgft.set_time_index('dkd_events', 'ts')").unwrap();
+        assert_duckdb_matches_postgres("dkd", RUNNING_ARGS);
+    }
+
+    /// Writing server files takes pg_write_server_files, as COPY TO a file does
+    #[pg_test(
+        error = "export_matrix: permission denied: writing files needs pg_write_server_files"
+    )]
+    fn test_export_matrix_needs_pg_write_server_files() {
+        setup_running("dkp", "timestamptz");
+        Spi::run(
+            "SELECT pgft.set_time_index('dkp_events', 'ts');
+             SELECT * FROM pgft.synthesize_features('dkp_pg', 'dkp_events', 'id',
+                cutoff_times_table := 'dkp_cutoffs', agg_primitives := ARRAY['count']);
+             CREATE ROLE dkp_user;
+             GRANT USAGE ON SCHEMA pgft TO dkp_user;
+             GRANT SELECT ON ALL TABLES IN SCHEMA pgft, public TO dkp_user;
+             SET LOCAL ROLE dkp_user;
+             SELECT pgft.export_matrix('dkp_pg');",
+        )
+        .unwrap();
+    }
+
+    /// More than the DuckDB memory limit, with spilling off (the default):
+    /// the export fails and says what to do; with a spill limit it spills
+    /// and leaves no spill files
+    #[pg_test]
+    fn test_export_matrix_out_of_memory_says_what_to_do() {
+        setup_running("dko", "timestamptz");
+        Spi::run(
+            "INSERT INTO dko_events
+               SELECT g, 1 + g % 6, 'd' || (g % 5), 'buy', false, g % 97, g % 89,
+                      '2024-01-01'::timestamptz + g * interval '1 minute'
+               FROM generate_series(301, 200000) g;
+             INSERT INTO dko_cutoffs SELECT id, ts FROM dko_events WHERE id > 300;
+             SELECT pgft.set_time_index('dko_events', 'ts');
+             SELECT * FROM pgft.synthesize_features('dko_pg', 'dko_events', 'id',
+                cutoff_times_table := 'dko_cutoffs', agg_primitives := ARRAY['count', 'mean'],
+                windows := ARRAY['1 day'], build := false);
+             CREATE TEMP TABLE dko_msg (m text);
+             SET LOCAL pg_feature.duckdb_memory_limit = '1MB';
+             DO $$ BEGIN
+               PERFORM pgft.export_matrix('dko_pg');
+               INSERT INTO dko_msg VALUES ('exported');
+             EXCEPTION WHEN others THEN INSERT INTO dko_msg VALUES (SQLERRM);
+             END $$;",
+        )
+        .unwrap();
+        let m = Spi::get_one::<String>("SELECT m FROM dko_msg")
+            .unwrap()
+            .unwrap();
+        assert!(
+            m.starts_with(
+                "export_matrix: SQL execution error: duckdb: the matrix needs more memory than \
+                 pg_feature.duckdb_memory_limit (1MB), and spilling to disk is off."
+            ),
+            "{m}"
+        );
+        assert!(m.contains("SET pg_feature.duckdb_spill_limit"), "{m}");
+
+        let path = Spi::get_one::<String>(
+            "SET LOCAL pg_feature.duckdb_memory_limit = '64MB';
+             SET LOCAL pg_feature.duckdb_spill_limit = '2GB';
+             SELECT pgft.export_matrix('dko_pg', threads => 2)",
+        )
+        .unwrap()
+        .unwrap();
+        let spill = std::path::Path::new(&path).with_file_name("tmp");
+        assert!(!spill.exists() || std::fs::read_dir(&spill).unwrap().next().is_none());
+    }
+
+    /// Cutoffs other than each row's own time: no running aggregations
+    #[pg_test]
+    fn test_running_aggregations_need_event_cutoffs() {
+        setup_running("rn", "timestamptz");
+        Spi::run(
+            "SELECT pgft.set_time_index('rn_events', 'ts');
+             UPDATE rn_cutoffs SET cutoff_time = cutoff_time + interval '1 hour' WHERE id = 5;
+             SELECT * FROM pgft.synthesize_features('rn_proj', 'rn_events', 'id',
+                cutoff_times_table := 'rn_cutoffs', parents := true, max_depth := 2,
+                agg_primitives := ARRAY['count', 'mean']);",
+        )
+        .unwrap();
+        let sql = Spi::get_one::<String>(
+            "SELECT batch_sql FROM pgft.build_jobs WHERE project_name = 'rn_proj'",
+        )
+        .unwrap()
+        .unwrap_or_default();
+        assert!(!sql.contains("_run_"), "{sql}");
     }
 
     /// A synthetic fraud event log: normal purchases per account on its own device, a
@@ -2569,20 +3810,28 @@ mod tests {
         .unwrap();
     }
 
-    /// Regenerating cutoffs silently dropped the matrix built on them (CASCADE)
+    /// Regenerating cutoffs once silently dropped the matrix built on them
+    /// (CASCADE). The matrix is a table now and does not depend on its
+    /// cutoffs: it keeps its rows until rebuilt, and a rebuild reads the new ones.
     #[pg_test]
-    #[should_panic(expected = "depend on it")]
     fn test_make_temporal_cutoffs_keeps_dependent_matrix() {
         setup_shop("mk");
         Spi::run(
             "SELECT pgft.make_temporal_cutoffs('mk_customers', 'id', '2024-01-01', '1 month',
                                                'mk_cutoffs', num_windows := 2);
              SELECT * FROM pgft.synthesize_features('mk_proj', 'mk_customers', 'id',
-                cutoff_times_table := 'mk_cutoffs', max_depth := 1);
-             SELECT pgft.make_temporal_cutoffs('mk_customers', 'id', '2024-01-01', '1 month',
+                cutoff_times_table := 'mk_cutoffs', max_depth := 1);",
+        )
+        .unwrap();
+        let before = count("SELECT COUNT(*) FROM mk_proj");
+        Spi::run(
+            "SELECT pgft.make_temporal_cutoffs('mk_customers', 'id', '2024-01-01', '1 month',
                                                'mk_cutoffs', num_windows := 3);",
         )
         .unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM mk_proj"), before);
+        crate::build::build_in_transaction("mk_proj").unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM mk_proj"), before / 2 * 3);
     }
 
     /// AVG_TIME_BETWEEN subtracted two dates, which is an integer, not an interval

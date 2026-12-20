@@ -10,6 +10,7 @@ use crate::index::filter;
 use crate::storage::{merge_storage_options, register_storage_handlers};
 use arrow_schema::{DataType, TimeUnit};
 use object_store::path::Path as ObjPath;
+use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::statistics::Statistics;
@@ -47,9 +48,12 @@ pub fn read_files(req: ReadRequest) -> Result<Vec<Value>, String> {
         .map_err(|e| format!("failed to build tokio runtime: {}", e))?;
 
     runtime.block_on(async {
-        let table = deltalake::open_table_with_storage_options(req.location, storage_options)
-            .await
-            .map_err(|e| format!("failed to open Delta table: {}", e))?;
+        let table = deltalake::open_table_with_storage_options(
+            crate::storage::table_url(req.location)?,
+            storage_options,
+        )
+        .await
+        .map_err(|e| format!("failed to open Delta table: {}", e))?;
         let store = table.object_store();
 
         let mut rows: Vec<Value> = Vec::new();

@@ -1,42 +1,21 @@
-//! CP-SAT scheduling surface for pg_ortools (feature `cpsat`).
+//! Schedules stored row by row: intervals, stations, precedences and a wait to
+//! minimise, solved by Pumpkin (feature `cpsat`). The model language says the same
+//! in one text (`crate::models`).
 //!
-//! Exposes interval variables, cumulative resources, precedences, and a
-//! minimise-wait objective as SQL, backed by the pure-Rust `ortools_core::cpsat`
-//! engine (Pumpkin). Solving is synchronous via [`solve_cp_sync`]; the async
-//! worker path is a later phase.
-//!
-//! Storage mirrors the engine model:
 //! - `cp_intervals`   — operations `[start, start+duration)`
-//! - `cp_resources`   — a station with an integer `capacity` (1 ⇒ disjunctive)
-//! - `cp_demands`     — how much of a resource an interval consumes while running
+//! - `cp_resources`   — a station with an integer `capacity` (1: one at a time)
+//! - `cp_demands`     — how much of a resource an interval needs while running
 //! - `cp_precedences` — `end[before] + gap <= start[after]`
 //! - `cp_wait_objectives` — minimise `weight · (start[after] - end[before])`
-//!
-//! Constraints reference intervals/resources by name; the loader resolves names
-//! to engine indices when building the model.
 
 use std::collections::HashMap;
 
-use ortools_core::cpsat::{Model, SolveLimits, SolveOutcome};
+use ortools_core::model::{Cmp, Direction, Domain, LinExpr, Model, Objective, Rule, Task, VarId};
+use ortools_core::pumpkin::Pumpkin;
+use ortools_core::solve::{solve, Limits, Outcome};
 use pgrx::prelude::*;
 
 use crate::error::PgOrtoolsError;
-
-/// True when this backend has a pending cancel/terminate (statement_timeout,
-/// `pg_cancel_backend`, `pg_terminate_backend`, or shutdown).
-///
-/// A plain volatile read of Postgres' interrupt flags. Crucially it does **not**
-/// `longjmp` out of the CP solver's Rust stack the way `CHECK_FOR_INTERRUPTS`
-/// would — that would skip destructors mid-search. Instead the search stops
-/// cleanly, and the caller runs a real interrupt check at a safe point once the
-/// solve has returned. This is what makes a synchronous `solve_cp_sync` respond
-/// to `statement_timeout` and client cancel instead of pinning a core forever.
-pub fn backend_interrupt_pending() -> bool {
-    unsafe {
-        std::ptr::addr_of!(pg_sys::QueryCancelPending).read_volatile() != 0
-            || std::ptr::addr_of!(pg_sys::ProcDiePending).read_volatile() != 0
-    }
-}
 
 // =============================================================================
 // Schema (feature-gated: only created when the extension is built with `cpsat`)
@@ -197,8 +176,8 @@ fn minimize_wait(problem: &str, after: &str, before: &str, weight: default!(i32,
 /// found so far (status `FEASIBLE`), or `UNKNOWN` if none was found yet.
 #[pg_extern]
 fn solve_cp_sync(problem: &str) -> pgrx::JsonB {
-    let limits = crate::worker::cp_solve_limits();
-    let json = match solve_and_store_cp(problem, &limits, &mut backend_interrupt_pending) {
+    let time = crate::worker::solver_time_limit();
+    let json = match solve_and_store_cp(problem, time) {
         Ok(json) => json,
         Err(e) => pgrx::error!("{}", e),
     };
@@ -220,6 +199,7 @@ fn solve_cp(problem: &str, time_limit_seconds: default!(Option<i32>, "NULL")) ->
     let config = crate::jobs::SolveJobConfig {
         time_limit_seconds,
         strategy: Some("cpsat".to_string()),
+        ..Default::default()
     };
     match crate::jobs::queue_solve_job(problem, &config) {
         Ok(job_id) => job_id,
@@ -244,30 +224,61 @@ fn run_for_problem(
     }
 }
 
-/// Load, solve (bounded by `limits`, interruptible via `cancelled`), store, and
-/// return the result JSON. Shared by the synchronous [`solve_cp_sync`] and the
-/// background-worker path.
-///
-/// `cancelled` is polled during the search: `solve_cp_sync` wires it to the
-/// backend's interrupt flags; the worker wires it to the job's `cancelled` state.
-pub fn solve_and_store_cp(
+/// Load, solve, store and return the result.
+fn solve_and_store_cp(
     problem: &str,
-    limits: &SolveLimits,
-    cancelled: &mut dyn FnMut() -> bool,
+    time: std::time::Duration,
 ) -> Result<serde_json::Value, PgOrtoolsError> {
-    let result = build_cp_result(problem, limits, cancelled)?;
+    let schedule = load_schedule(problem)?;
+    let result = schedule.solve(time, &mut crate::solver::backend_interrupt_pending)?;
     store_cp_solution(problem, &result)?;
     Ok(result)
 }
 
-fn build_cp_result(
-    problem: &str,
-    limits: &SolveLimits,
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Result<serde_json::Value, PgOrtoolsError> {
-    let (model, names) = load_cp_model(problem)?;
-    let outcome = model.solve_with(limits, cancelled);
-    Ok(outcome_to_json(&outcome, &model, &names))
+/// A stored schedule as a model. `intervals[n]` is variable `n`'s name and
+/// duration.
+pub(crate) struct Schedule {
+    model: Model,
+    intervals: Vec<(String, i64)>,
+}
+
+impl Schedule {
+    /// Solve, outside any transaction. `cancelled` is polled during the search.
+    pub fn solve(
+        &self,
+        time: std::time::Duration,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<serde_json::Value, PgOrtoolsError> {
+        let limits = Limits {
+            time: Some(time),
+            first_feasible: false,
+        };
+        let outcome = solve(&self.model, &Pumpkin, &limits, cancelled)?;
+        // Without a goal there is nothing to be optimal about.
+        let status = match (&outcome, &self.model.objective) {
+            (Outcome::Solved { .. }, None) => "FEASIBLE",
+            _ => outcome.status(),
+        };
+        let mut intervals = serde_json::Map::new();
+        let mut objective = serde_json::Value::Null;
+        if let Outcome::Solved { values, .. } = &outcome {
+            for ((name, duration), start) in self.intervals.iter().zip(values) {
+                let start = *start as i64;
+                intervals.insert(
+                    name.clone(),
+                    serde_json::json!({ "start": start, "end": start + duration }),
+                );
+            }
+            if let Some(o) = &self.model.objective {
+                objective = (o.expr.eval(values) as i64).into();
+            }
+        }
+        Ok(serde_json::json!({
+            "status": status,
+            "objective": objective,
+            "intervals": intervals,
+        }))
+    }
 }
 
 /// Persist a CP result into `pgortools.solutions` so `get_solution` can return
@@ -297,44 +308,56 @@ pub(crate) fn store_cp_solution(
     Ok(())
 }
 
-/// Load a problem's scheduling model from the `cp_*` tables. Returns the engine
-/// model plus the index→interval-name mapping needed to decode the solution.
-/// Must run inside a transaction (SPI); the returned `Model`/names are fully
-/// owned, so the caller can drop the transaction and solve outside it.
-pub(crate) fn load_cp_model(problem: &str) -> Result<(Model, Vec<String>), PgOrtoolsError> {
+/// Load a problem's schedule from the `cp_*` tables. Needs a transaction; the
+/// result does not.
+pub(crate) fn load_schedule(problem: &str) -> Result<Schedule, PgOrtoolsError> {
     let problem_id = Spi::get_one_with_args::<i64>(
-        "SELECT id FROM pgortools.problems WHERE name = $1",
+        "SELECT id::bigint FROM pgortools.problems WHERE name = $1",
         &[problem.into()],
     )?
     .ok_or_else(|| PgOrtoolsError::ProblemNotFound(problem.to_string()))?;
 
     let mut model = Model::new();
-    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut idx_to_name: Vec<String> = Vec::new();
+    let mut by_name: HashMap<String, (VarId, i64)> = HashMap::new();
+    let mut intervals: Vec<(String, i64)> = Vec::new();
 
-    // Intervals — ordered by id so indices are stable/deterministic.
-    Spi::connect(|client| {
+    let rows: Vec<(String, i32, i32, i32)> = Spi::connect(|client| {
         let q = format!(
             "SELECT name::text, duration, earliest_start, latest_end \
              FROM pgortools.cp_intervals WHERE problem_id = {problem_id} ORDER BY id"
         );
+        let mut out = Vec::new();
         for row in client.select(&q, None, &[])? {
-            let name: String = row.get(1)?.unwrap_or_default();
-            let duration: i32 = row.get(2)?.unwrap_or(0);
-            let earliest_start: i32 = row.get(3)?.unwrap_or(0);
-            let latest_end: i32 = row.get(4)?.unwrap_or(0);
-            let idx = model.add_interval(name.clone(), duration, earliest_start, latest_end);
-            name_to_idx.insert(name.clone(), idx);
-            idx_to_name.push(name);
+            out.push((
+                row.get(1)?.unwrap_or_default(),
+                row.get(2)?.unwrap_or(0),
+                row.get(3)?.unwrap_or(0),
+                row.get(4)?.unwrap_or(0),
+            ));
         }
-        Ok::<_, pgrx::spi::Error>(())
+        Ok::<_, pgrx::spi::Error>(out)
     })?;
-
-    let idx = |n: &str| -> Result<usize, PgOrtoolsError> {
-        name_to_idx
-            .get(n)
-            .copied()
-            .ok_or_else(|| PgOrtoolsError::InvalidParameter(format!("unknown interval '{n}'")))
+    for (name, duration, earliest_start, latest_end) in rows {
+        let duration = i64::from(duration);
+        let start = Domain::Int {
+            min: earliest_start.into(),
+            max: i64::from(latest_end) - duration,
+        };
+        let start = model.add_var(name.as_str(), start)?;
+        by_name.insert(name.clone(), (start, duration));
+        intervals.push((name, duration));
+    }
+    let find = |n: &str| -> Result<(VarId, i64), PgOrtoolsError> {
+        let found = by_name.get(n).copied();
+        found.ok_or_else(|| PgOrtoolsError::InvalidParameter(format!("unknown interval '{n}'")))
+    };
+    // start[after] - end[before]
+    let wait = |before: &str, after: &str| -> Result<LinExpr, PgOrtoolsError> {
+        let ((before, duration), (after, _)) = (find(before)?, find(after)?);
+        let mut wait = LinExpr::term(after, 1.0);
+        wait.add_scaled(&LinExpr::term(before, 1.0), -1.0);
+        wait.constant = -duration as f64;
+        Ok(wait)
     };
 
     // Resources → one cumulative per resource, from its demand rows.
@@ -372,13 +395,17 @@ pub(crate) fn load_cp_model(problem: &str) -> Result<(Model, Vec<String>), PgOrt
         if members.is_empty() {
             continue; // a resource nobody uses constrains nothing
         }
-        let mut intervals = Vec::with_capacity(members.len());
-        let mut demands = Vec::with_capacity(members.len());
+        let mut tasks = Vec::with_capacity(members.len());
         for (interval, demand) in members {
-            intervals.push(idx(&interval)?);
-            demands.push(demand);
+            let (start, duration) = find(&interval)?;
+            tasks.push(Task {
+                start,
+                duration,
+                demand: demand.into(),
+            });
         }
-        model.add_cumulative(intervals, demands, capacity);
+        let capacity = capacity.into();
+        model.add_constraint(resource, Rule::Cumulative { tasks, capacity });
     }
 
     // Precedences.
@@ -398,7 +425,12 @@ pub(crate) fn load_cp_model(problem: &str) -> Result<(Model, Vec<String>), PgOrt
         Ok::<_, pgrx::spi::Error>(out)
     })?;
     for (before, after, gap) in precedences {
-        model.add_precedence(idx(&before)?, idx(&after)?, gap);
+        let rule = Rule::Linear {
+            expr: wait(&before, &after)?,
+            cmp: Cmp::Ge,
+            rhs: gap.into(),
+        };
+        model.add_constraint(format!("{before} before {after}"), rule);
     }
 
     // Wait objective.
@@ -417,44 +449,17 @@ pub(crate) fn load_cp_model(problem: &str) -> Result<(Model, Vec<String>), PgOrt
         }
         Ok::<_, pgrx::spi::Error>(out)
     })?;
-    for (after, before, weight) in objectives {
-        model.minimize_wait(idx(&after)?, idx(&before)?, weight);
-    }
-
-    Ok((model, idx_to_name))
-}
-
-pub(crate) fn outcome_to_json(
-    outcome: &SolveOutcome,
-    model: &Model,
-    names: &[String],
-) -> serde_json::Value {
-    let (status, solution) = match outcome {
-        SolveOutcome::Optimal(s) => ("OPTIMAL", Some(s)),
-        SolveOutcome::Satisfiable(s) => ("FEASIBLE", Some(s)),
-        SolveOutcome::Infeasible => ("INFEASIBLE", None),
-        SolveOutcome::Unknown => ("UNKNOWN", None),
-    };
-
-    let mut intervals = serde_json::Map::new();
-    let mut objective = serde_json::Value::Null;
-    if let Some(sol) = solution {
-        for (i, name) in names.iter().enumerate() {
-            intervals.insert(
-                name.clone(),
-                serde_json::json!({ "start": sol.starts[i], "end": sol.end(model, i) }),
-            );
+    if !objectives.is_empty() {
+        let mut expr = LinExpr::default();
+        for (after, before, weight) in objectives {
+            expr.add_scaled(&wait(&before, &after)?, weight.into());
         }
-        if let Some(obj) = sol.objective {
-            objective = serde_json::json!(obj);
-        }
+        model.objective = Some(Objective {
+            direction: Direction::Minimize,
+            expr,
+        });
     }
-
-    serde_json::json!({
-        "status": status,
-        "objective": objective,
-        "intervals": serde_json::Value::Object(intervals),
-    })
+    Ok(Schedule { model, intervals })
 }
 
 // =============================================================================

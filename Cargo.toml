@@ -29,16 +29,16 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
 
 # Delta Lake / Arrow dependencies
-deltalake = { version = "0.22", default-features = false, features = ["datafusion"] }
-deltalake-aws = "0.6"
-deltalake-azure = "0.6"
-deltalake-gcp = "0.6"
-arrow = { version = "53", default-features = false, features = ["prettyprint"] }
-arrow-array = "53"
-arrow-schema = "53"
-arrow-json = "53"
-parquet = { version = "53", default-features = false, features = ["arrow", "snap", "zstd"] }
-object_store = { version = "0.11", features = ["aws", "azure", "gcp"] }
+deltalake = { version = "1.1", default-features = false, features = ["datafusion", "rustls"] }
+deltalake-aws = "1.0"
+deltalake-azure = "1.0"
+deltalake-gcp = "1.0"
+arrow = { version = "59", default-features = false, features = ["prettyprint"] }
+arrow-array = "59"
+arrow-schema = "59"
+arrow-json = "59"
+parquet = { version = "59", default-features = false, features = ["arrow", "snap", "zstd"] }
+object_store = { version = "0.13", features = ["aws", "azure", "gcp"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 chrono = { version = "0.4", features = ["serde"] }

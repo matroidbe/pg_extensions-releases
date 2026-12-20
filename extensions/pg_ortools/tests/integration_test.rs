@@ -1145,6 +1145,139 @@ fn test_async_solve_auto_strategy() {
     cleanup_problem("it_strat_auto");
 }
 
+/// `local_search` is the documented name for "local search, default algorithm",
+/// and what Eidos submits for an async `strategy: local_search`.
+#[test]
+fn test_async_solve_local_search_strategy() {
+    skip_if_not_running!();
+    let name = "it_strat_ls";
+    setup_local_it_problem(name);
+    let job_id = query_one(&format!(
+        "SELECT pgortools.solve_with_strategy('{name}', 'local_search', 1)"
+    ))
+    .unwrap()
+    .unwrap();
+    wait_for(
+        "local_search strategy",
+        &format!("SELECT state FROM pgortools.solve_jobs WHERE id = {job_id}"),
+        "completed",
+        STRATEGY_TIMEOUT,
+    )
+    .expect("local_search strategy solve should complete");
+    cleanup_jobs(name);
+    cleanup_problem(name);
+}
+
+/// `cancel_solve` stops a running local search, which would otherwise use its
+/// whole time limit: the next job gets the only worker at once.
+#[test]
+fn test_cancel_running_local_search_frees_worker() {
+    skip_if_not_running!();
+    let (name, next) = ("it_ls_cancel", "it_ls_next");
+    for n in [name, next] {
+        cleanup_jobs(n);
+        cleanup_problem(n);
+    }
+    execute(&format!("SELECT pgortools.create_problem('{name}')")).unwrap();
+    execute(&format!(
+        "SELECT pgortools.add_bool_var('{name}', 'x_' || i || '_' || j) \
+         FROM generate_series(0, 11) i, generate_series(0, 11) j"
+    ))
+    .unwrap();
+    // Two items per slot are one too many, and no single rule shows it.
+    for (kind, config) in [
+        ("capacity", r#"{"limit": 1}"#.to_string()),
+        (
+            "skill_match",
+            serde_json::json!({"feasible": vec![(0..12).map(|j| j < 11).collect::<Vec<_>>(); 12]})
+                .to_string(),
+        ),
+    ] {
+        execute(&format!(
+            "SELECT pgortools.add_typed_constraint('{name}', '{kind}', '{config}')"
+        ))
+        .unwrap();
+    }
+    let submit = |problem: &str, limit: i32| -> String {
+        let id = query_one(&format!(
+            "SELECT pgortools.solve_with_strategy('{problem}', 'local_search', {limit})"
+        ));
+        format!(
+            "SELECT state FROM pgortools.solve_jobs WHERE id = {}",
+            id.unwrap().unwrap()
+        )
+    };
+    let state = submit(name, 60);
+    wait_for("running", &state, "solving", Duration::from_secs(10)).unwrap();
+    let id = state.rsplit(' ').next().unwrap();
+    let done = query_one(&format!("SELECT pgortools.cancel_solve({id})")).unwrap();
+    assert_eq!(done.as_deref(), Some("true"));
+
+    setup_local_it_problem(next);
+    let after = submit(next, 1);
+    wait_for("the next job", &after, "completed", Duration::from_secs(15)).unwrap();
+    assert_eq!(query_one(&state).unwrap().as_deref(), Some("cancelled"));
+    for n in [name, next] {
+        cleanup_jobs(n);
+        cleanup_problem(n);
+    }
+}
+
+/// A job's time limit reaches HiGHS: this market split would otherwise hold the
+/// worker far longer than the test waits.
+#[test]
+fn test_async_mip_time_limit_bounds_hard_solve() {
+    skip_if_not_running!();
+    let name = "it_mip_limit";
+    cleanup_problem(name);
+    cleanup_jobs(name);
+    execute(&format!("SELECT pgortools.create_problem('{name}')")).unwrap();
+    execute(&format!(
+        "SELECT pgortools.add_bool_var('{name}', 'x' || j) FROM generate_series(1, 40) j"
+    ))
+    .unwrap();
+    execute(&format!(
+        "SELECT pgortools.add_int_var('{name}', v || r, 0, 10000) \
+         FROM generate_series(1, 5) r, unnest(ARRAY['p', 'm']) v"
+    ))
+    .unwrap();
+    // Coefficients are fixed (hashed from r and j), so every run is the same problem.
+    execute(&format!(
+        "SELECT pgortools.add_constraint('{name}', string_agg(c || '*x' || j, ' + ') \
+             || ' + p' || r || ' - m' || r || ' == ' || div(sum(c), 2)) \
+         FROM (SELECT r, j, abs(hashint8(r * 1000 + j)::bigint) % 100 AS c \
+               FROM generate_series(1, 5) r, generate_series(1, 40) j) t GROUP BY r"
+    ))
+    .unwrap();
+    execute(&format!(
+        "SELECT pgortools.minimize('{name}', string_agg('p' || r || ' + m' || r, ' + ')) \
+         FROM generate_series(1, 5) r"
+    ))
+    .unwrap();
+
+    let job_id = query_one(&format!(
+        "SELECT pgortools.solve_with_strategy('{name}', 'mip', 1)"
+    ))
+    .unwrap()
+    .unwrap();
+    wait_for(
+        "time-limited MIP",
+        &format!("SELECT state FROM pgortools.solve_jobs WHERE id = {job_id}"),
+        "completed",
+        SOLVE_TIMEOUT,
+    )
+    .expect("a MIP job must stop at its time limit");
+    let status = query_one(&format!(
+        "SELECT s.status FROM pgortools.solutions s JOIN pgortools.problems p \
+         ON p.id = s.problem_id WHERE p.name = '{name}'"
+    ))
+    .unwrap();
+    assert_eq!(status.as_deref(), Some("FEASIBLE"));
+
+    cleanup_jobs(name);
+    cleanup_problem(name);
+}
+
 #[test]
 fn test_async_solve_invalid_strategy() {
     skip_if_not_running!();
@@ -1877,4 +2010,72 @@ fn test_benchmark_gap_c1030_sync() {
     );
 
     cleanup_problem("it_bench_gap1030");
+}
+
+// =============================================================================
+// Models in the background
+// =============================================================================
+
+/// The whole way: the session reads the rows, the worker solves, the session that
+/// asked reads the plan, and nobody else does.
+#[test]
+fn test_async_model() {
+    skip_if_not_running!();
+    execute(
+        "DROP TABLE IF EXISTS it_am_worker; CREATE TABLE it_am_worker (id int, cost int);
+         INSERT INTO it_am_worker VALUES (1, 7), (2, 3), (3, 9)",
+    )
+    .unwrap();
+    let model = "model it_am(most int) {
+        set worker = sql { SELECT id, cost FROM it_am_worker WHERE cost <= $most }
+        var picked[worker]: bool
+        constraint two: sum(w in worker: picked[w]) = 2
+        minimize cost: sum(w in worker: w.cost * picked[w]) }";
+    let ask = |most: i32| {
+        query_one(&format!(
+            "SELECT pgortools.solve_model_text_async($m${model}$m$, '{{\"most\": {most}}}')"
+        ))
+        .unwrap()
+        .unwrap()
+    };
+    let state = |job: &str| format!("SELECT state FROM pgortools.solve_jobs WHERE id = {job}");
+    let result = |job: &str| query_one(&format!("SELECT pgortools.model_result({job})::text"));
+
+    let job = ask(9);
+    wait_for("model job", &state(&job), "completed", STRATEGY_TIMEOUT).unwrap();
+    let out: serde_json::Value = serde_json::from_str(&result(&job).unwrap().unwrap()).unwrap();
+    assert_eq!(out["goals"][0]["value"], 10.0, "{out}");
+    assert_eq!(out["status"], "OPTIMAL", "{out}");
+    let left = query_one(&format!(
+        "SELECT pending IS NULL FROM pgortools.model_solutions WHERE job_id = {job}"
+    ));
+    assert_eq!(
+        left.unwrap().as_deref(),
+        Some("true"),
+        "the copy of the data is gone"
+    );
+
+    // One worker left for two places: an answer, not a failed job.
+    let job = ask(3);
+    wait_for(
+        "impossible model",
+        &state(&job),
+        "completed",
+        STRATEGY_TIMEOUT,
+    )
+    .unwrap();
+    assert!(result(&job).unwrap().unwrap().contains("INFEASIBLE"));
+
+    execute("DROP ROLE IF EXISTS it_am_other; CREATE ROLE it_am_other").unwrap();
+    let spy = execute(&format!(
+        "SET ROLE it_am_other; SELECT pgortools.model_result({job})"
+    ));
+    assert!(spy.is_err(), "only the role that asked may read the plan");
+    execute(
+        "SET ROLE it_am_other; DO $$ BEGIN
+             IF EXISTS (SELECT 1 FROM pgortools.model_solutions) THEN RAISE 'seen'; END IF;
+         END $$",
+    )
+    .expect("another role sees no solution");
+    execute("DROP ROLE it_am_other; DROP TABLE it_am_worker").unwrap();
 }

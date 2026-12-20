@@ -1,0 +1,2 @@
+-- pg_delta 0.3.4 -> 0.3.5
+-- No SQL changes: built on deltalake 1.1 (from 0.22), arrow 59 and object_store 0.13.

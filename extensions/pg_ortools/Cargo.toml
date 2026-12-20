@@ -1,6 +1,6 @@
 [package]
 name = "pg_ortools"
-version = "0.3.5"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -35,7 +35,7 @@ pgrx.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ortools_core = { path = "../../crates/ortools_core" }
+ortools_core = { path = "../../crates/ortools_core", features = ["microlp"] }
 
 [dev-dependencies]
 toml.workspace = true

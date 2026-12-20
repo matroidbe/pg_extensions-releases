@@ -59,7 +59,8 @@ fn delta_type_to_arrow(dt: &DeltaDataType) -> ArrowDataType {
                 // Always use UTC timezone to avoid Delta Lake writer v7+ feature requirements
                 ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
-            PrimitiveType::Decimal(_, _) => ArrowDataType::Float64, // Simplified
+            PrimitiveType::Decimal(_) => ArrowDataType::Float64, // Simplified
+            _ => ArrowDataType::Utf8,                            // void, intervals: as string
         },
         _ => ArrowDataType::Utf8, // Complex types as string fallback
     }
@@ -135,11 +136,13 @@ impl IngestStream {
             merge_storage_options(&self.config.uri, self.config.storage_options.as_ref());
 
         // Open the Delta table
-        let table =
-            deltalake::open_table_with_storage_options(&self.config.uri, storage_options.clone())
-                .await?;
+        let table = deltalake::open_table_with_storage_options(
+            crate::storage::table_url(&self.config.uri)?,
+            storage_options.clone(),
+        )
+        .await?;
 
-        let latest_version = table.version();
+        let latest_version = crate::storage::table_version(&table);
 
         // Get current table-level progress
         let current_version = get_current_version(&self.config.name)?;
@@ -174,7 +177,7 @@ impl IngestStream {
         );
 
         // Get partition columns from metadata
-        let partition_columns = table.metadata()?.partition_columns.clone();
+        let partition_columns = table.snapshot()?.metadata().partition_columns().to_vec();
         let is_partitioned = !partition_columns.is_empty();
 
         // Get all files with their partition info

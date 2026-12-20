@@ -67,10 +67,77 @@ Returns the first feasible solution without optimizing. Much faster — useful f
 
 ```sql
 SELECT pgortools.solve_greedy('example');
--- Returns: {"status": "OPTIMAL", "method": "greedy", "objective": ..., "values": {...}}
+-- Returns: {"status": "FEASIBLE", "method": "greedy", "objective": ..., "values": {...}}
 ```
 
 The greedy solver uses the same problem definition and constraints. The difference is it accepts any feasible solution instead of searching for the optimal one. Use `solve_sync` when you need the best answer, `solve_greedy` when you need a quick answer.
+
+## Models as text
+
+A problem over tables is easiest to write, and to read back, in the model language. Sets are
+SQL queries; everything else ranges over their rows.
+
+```sql
+SELECT pgortools.create_model($$
+model roster(week_start date) {
+  set employee = sql { SELECT id, hourly_rate FROM hr.employee WHERE active }
+  set shift    = sql { SELECT id, hours FROM hr.shift
+                       WHERE day >= $week_start AND day < $week_start + 7 }
+  set can_work = sql { SELECT e.id AS employee, s.id AS shift
+                       FROM hr.employee e JOIN hr.shift s ON s.skill = ANY (e.skills) }
+
+  var works[employee, shift] in can_work: bool
+
+  constraint staffed:    for s in shift:    exactly_one(e in employee: works[e, s])
+  constraint max_shifts: for e in employee: sum(s in shift: works[e, s]) <= 5
+
+  minimize wages: sum(e in employee, s in shift: e.hourly_rate * s.hours * works[e, s])
+}
+$$);
+
+-- Sizes, ignored rows and which solvers take it, without solving
+SELECT pgortools.explain_model('roster', '{"week_start": "2026-03-02"}');
+
+-- The plan comes back as rows
+SELECT p.* FROM pgortools.solve_model('roster', '{"week_start": "2026-03-02"}') r,
+  jsonb_to_recordset(r->'plan'->'works') AS p(employee int, shift int);
+```
+
+`solve_model_text(source, params)` solves a model without storing it. When no plan exists, the
+result names the constraints that clash. The whole language is in
+[design/pg_ortools/model.md](../../design/pg_ortools/model.md#the-dsl).
+
+Tasks in time are `interval`s. `start()` and `end()` read when one runs, and `running(...)`
+limits how many run at once:
+
+```
+interval run[s in step]: s.minutes within s.earliest .. 480
+constraint cooks: for w in station: running(s in step where s.station = w.id: run[s]) <= w.cooks
+constraint order: for f in follows: end(run[f.first]) <= start(run[f.next])
+```
+
+### Changing a plan in use
+
+Someone is ill on Tuesday. A `replan` block says what the plan is now, what may no longer
+move and what a change costs, so that the new plan disturbs as few people as it can:
+
+```sql
+SELECT pgortools.create_replan($$
+replan this_week for roster {
+  current works = sql { SELECT employee, shift FROM hr.roster }
+  freeze works in sql { SELECT r.employee, r.shift FROM hr.roster r
+                        JOIN hr.shift s ON s.id = r.shift WHERE s.day <= current_date }
+  change cost 50 per works
+  limit changes <= 10
+}
+$$);
+
+SELECT c.* FROM pgortools.replan_model('this_week', '{"week_start": "2026-03-02"}') r,
+  jsonb_to_recordset(r->'changes') AS c(action text, employee int, shift int, reason text);
+```
+
+Nothing is applied. Apply the changes in your own transaction: lock the plan's rows, call
+`pgortools.check_proposal(proposal_id)`, which fails when the plan has changed since, and write.
 
 ## Async Workflow
 
@@ -137,9 +204,25 @@ Supported constraint syntax:
 - `pgortools.solve(problem)` - Submit async solve job, returns job_id (bigint)
 - `pgortools.solve_sync(problem)` - Solve synchronously, returns optimal JSONB result
 - `pgortools.solve_greedy(problem)` - Solve synchronously, returns first feasible solution (fast)
+- `pgortools.solve_local(problem, algorithm, time_limit_seconds)` - Solve with local search: a good plan, without proof
+- `pgortools.solve_auto(problem, time_limit_seconds)` - MIP, or local search from `pg_ortools.auto_threshold` yes/no variables
+- `pgortools.solve_with_strategy(problem, strategy, time_limit_seconds)` - Async, with the solver named
 - `pgortools.solve_status(job_id)` - Get job status as a table row
 - `pgortools.cancel_solve(job_id)` - Cancel a queued or running job
 - `pgortools.get_solution(problem)` - Get the most recent solution
+
+### Models
+
+- `pgortools.create_model(source)` - Store a model, or a new version of it; returns the version
+- `pgortools.solve_model(name, params, solver, time_limit)` - Solve the newest version, returns the plan as JSONB
+- `pgortools.explain_model(name, params)` - What the model becomes with today's data
+- `pgortools.solve_model_text(source, params, solver, time_limit)`, `pgortools.explain_model_text(source, params)` - The same without storing
+- `pgortools.solve_model_async(name, params, solver, time_limit)`, `pgortools.solve_model_text_async(...)` - Solve in the background worker, returns a job id
+- `pgortools.model_result(job_id)` - The result of a background solve, null while it runs
+- `pgortools.create_replan(source)` - Store how a model's plan may change
+- `pgortools.replan_model(replan, params, solver, time_limit)` - Solve from the plan in use, returns the changes as a proposal
+- `pgortools.check_proposal(proposal_id)` - Fail when the plan is no longer the one the proposal was made from
+- `pgortools.drop_model(name)` - Delete a model with its versions, replans and solutions
 
 ### Declarative API
 
@@ -204,7 +287,7 @@ The `solve_sync()` and `get_solution()` functions return JSONB:
 
 ```json
 {
-  "status": "Optimal",
+  "status": "OPTIMAL",
   "objective": 450.0,
   "values": {
     "x": 0,
@@ -214,10 +297,13 @@ The `solve_sync()` and `get_solution()` functions return JSONB:
 ```
 
 Status values:
-- `Optimal` - Found the optimal solution
-- `SubOptimal` - Found a feasible solution (may not be optimal)
-- `Infeasible` - No solution exists
-- `Unbounded` - The problem is unbounded
+- `OPTIMAL` - Proven: no better solution exists
+- `FEASIBLE` - Satisfies every rule; a better one may exist
+- `INFEASIBLE` - Proven: no solution exists
+- `UNBOUNDED` - The objective can improve without end
+- `UNKNOWN` - Stopped before any solution was found
+
+Every solution is checked against all rules before it is returned.
 
 ## Scheduling (CP-SAT)
 

@@ -201,68 +201,99 @@ pub struct SynthesisResult {
     pub output_name: String,
 }
 
-/// Main entry point for feature synthesis
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn synthesize_features_impl(
-    project_name: &str,
-    target_table: &str,
-    target_id: &str,
-    cutoff_time: Option<TimestampWithTimeZone>,
-    cutoff_times_table: Option<&str>,
-    cutoff_time_column: &str,
-    cutoff_interval: Option<&str>,
-    windows: Option<&[String]>,
-    tables: Option<&[String]>,
-    agg_primitives: &[String],
-    trans_primitives: &[String],
-    where_primitives: &[String],
-    max_interesting_values: i32,
-    with_window_ratios: bool,
-    prune: bool,
-    ignore_columns: &[String],
-    agg_trans_primitives: &[String],
-    parents: bool,
-    novelty_columns: &[String],
-    deviations: bool,
-    same_columns: &[String],
-    max_depth: i32,
-    output_name: &str,
-    if_exists: &str,
-) -> Result<SynthesisResult, PgFeatureError> {
-    let target_ref = parse_table_ref(target_table)?;
-    let output_ref = parse_table_ref(output_name)?;
+/// What `synthesize_features` was called with, defaults resolved: stored with
+/// the matrix (`feature_matrices.params`) so `build_matrix` can generate the
+/// same features again
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SynthParams {
+    pub project_name: String,
+    pub target_table: String,
+    pub target_id: String,
+    /// ISO 8601
+    pub cutoff_time: Option<String>,
+    pub cutoff_times_table: Option<String>,
+    pub cutoff_time_column: String,
+    pub cutoff_interval: Option<String>,
+    pub windows: Option<Vec<String>>,
+    pub tables: Option<Vec<String>>,
+    pub agg_primitives: Vec<String>,
+    pub trans_primitives: Vec<String>,
+    pub where_primitives: Vec<String>,
+    pub max_interesting_values: i32,
+    pub window_ratios: bool,
+    pub prune: bool,
+    pub ignore_columns: Vec<String>,
+    pub agg_trans_primitives: Vec<String>,
+    pub parents: bool,
+    pub novelty_columns: Vec<String>,
+    pub deviations: bool,
+    pub same_columns: Vec<String>,
+    pub max_depth: i32,
+    pub output_name: String,
+}
 
-    let exists_behavior = IfExists::from_str(if_exists).ok_or_else(|| {
-        PgFeatureError::InvalidParameter(format!("Invalid if_exists: {}", if_exists))
-    })?;
-    if exists_behavior == IfExists::Error && relation_exists(&output_ref)? {
-        return Err(PgFeatureError::InvalidParameter(format!(
-            "{} already exists (use if_exists => 'replace')",
-            output_ref.qualified_name()
-        )));
+/// The features of a project and what their SQL needs
+pub(crate) struct Plan {
+    pub target: TableRef,
+    pub target_id: String,
+    /// Every cutoff is its row's own time (`SqlGenerator::event_time_tick`)
+    pub event_time_tick: Option<&'static str>,
+    pub output: TableRef,
+    pub features: Vec<FeatureSpec>,
+    pub schema: SchemaInfo,
+    pub cutoff: CutoffSpec,
+    /// The cutoffs table the matrix reads, if any (auto cutoffs: pgft's)
+    pub cutoffs_table: Option<String>,
+}
+
+impl Plan {
+    pub fn generator(&self) -> SqlGenerator<'_> {
+        SqlGenerator {
+            target: &self.target,
+            target_id: &self.target_id,
+            features: &self.features,
+            time_indexes: &self.schema.time_indexes,
+            known_after: &self.schema.known_after,
+            event_time_tick: self.event_time_tick,
+            running_tables: None,
+            restrict_running: false,
+            duckdb: false,
+        }
     }
 
-    let agg_prims =
-        get_primitives_by_name(agg_primitives, true).map_err(PgFeatureError::InvalidParameter)?;
-    let trans_prims = get_primitives_by_name(trans_primitives, false)
+    pub fn per_entity(&self) -> bool {
+        matches!(self.cutoff, CutoffSpec::PerEntity { .. })
+    }
+}
+
+/// Validate the parameters and generate the features. `make_cutoffs`: create
+/// the auto-cutoff table (`synthesize_features`) rather than read the one it
+/// made (`build_matrix`).
+pub(crate) fn plan(p: &SynthParams, make_cutoffs: bool) -> Result<Plan, PgFeatureError> {
+    let target_ref = parse_table_ref(&p.target_table)?;
+    let output_ref = parse_table_ref(&p.output_name)?;
+
+    let agg_prims = get_primitives_by_name(&p.agg_primitives, true)
         .map_err(PgFeatureError::InvalidParameter)?;
-    let agg_trans_prims = get_primitives_by_name(agg_trans_primitives, false)
+    let trans_prims = get_primitives_by_name(&p.trans_primitives, false)
+        .map_err(PgFeatureError::InvalidParameter)?;
+    let agg_trans_prims = get_primitives_by_name(&p.agg_trans_primitives, false)
         .map_err(|e| PgFeatureError::InvalidParameter(format!("agg_trans_primitives: {}", e)))?;
-    let where_prims = get_primitives_by_name(where_primitives, true)
+    let where_prims = get_primitives_by_name(&p.where_primitives, true)
         .map_err(|e| PgFeatureError::InvalidParameter(format!("where_primitives: {}", e)))?;
-    if max_interesting_values < 0 {
+    if p.max_interesting_values < 0 {
         return Err(PgFeatureError::InvalidParameter(format!(
             "max_interesting_values must not be negative, got {}",
-            max_interesting_values
+            p.max_interesting_values
         )));
     }
 
     check_cutoff_modes(
-        cutoff_time.is_some(),
-        cutoff_times_table.is_some(),
-        cutoff_interval.is_some(),
+        p.cutoff_time.is_some(),
+        p.cutoff_times_table.is_some(),
+        p.cutoff_interval.is_some(),
     )?;
-    if let Some(interval) = cutoff_interval {
+    if let Some(interval) = p.cutoff_interval.as_deref() {
         if !is_positive_interval(interval)? {
             return Err(PgFeatureError::InvalidParameter(format!(
                 "cutoff_interval must be a positive interval, got '{}'",
@@ -270,7 +301,7 @@ pub(crate) fn synthesize_features_impl(
             )));
         }
     }
-    for window in windows.unwrap_or(&[]) {
+    for window in p.windows.as_deref().unwrap_or(&[]) {
         if !is_positive_interval(window)? {
             return Err(PgFeatureError::InvalidParameter(format!(
                 "window '{}' is not a positive interval",
@@ -279,11 +310,16 @@ pub(crate) fn synthesize_features_impl(
         }
     }
 
-    let relationships = filter_relationships(&target_ref, get_all_relationships()?, tables)?;
-    let spatial = filter_spatial(&target_ref, get_all_spatial_relationships()?, tables)?;
+    let relationships =
+        filter_relationships(&target_ref, get_all_relationships()?, p.tables.as_deref())?;
+    let spatial = filter_spatial(
+        &target_ref,
+        get_all_spatial_relationships()?,
+        p.tables.as_deref(),
+    )?;
 
-    let mut schema = load_schema(&target_ref, &relationships, &spatial, parents)?;
-    for entry in ignore_columns {
+    let mut schema = load_schema(&target_ref, &relationships, &spatial, p.parents)?;
+    for entry in &p.ignore_columns {
         let (table, column) = parse_column_ref(entry)
             .map_err(|e| PgFeatureError::InvalidParameter(format!("ignore_columns: {}", e)))?;
         let known = match schema.columns.get(&table) {
@@ -299,12 +335,12 @@ pub(crate) fn synthesize_features_impl(
         }
         schema.ignored.insert((table, column));
     }
-    if !parents && (deviations || !novelty_columns.is_empty()) {
+    if !p.parents && (p.deviations || !p.novelty_columns.is_empty()) {
         return Err(PgFeatureError::InvalidParameter(
             "novelty_columns and deviations need parents => true".to_string(),
         ));
     }
-    for column in novelty_columns {
+    for column in &p.novelty_columns {
         require_column(&target_ref, schema.columns(&target_ref)?, column)
             .map_err(|e| PgFeatureError::InvalidParameter(format!("novelty_columns: {}", e)))?;
         if schema.is_ignored(&target_ref, column) {
@@ -314,7 +350,7 @@ pub(crate) fn synthesize_features_impl(
             )));
         }
     }
-    for column in same_columns {
+    for column in &p.same_columns {
         require_column(&target_ref, schema.columns(&target_ref)?, column)
             .map_err(|e| PgFeatureError::InvalidParameter(format!("same_columns: {}", e)))?;
         if schema.is_ignored(&target_ref, column) {
@@ -329,70 +365,80 @@ pub(crate) fn synthesize_features_impl(
             &mut schema,
             &target_ref,
             &relationships,
-            max_interesting_values,
-            parents,
+            p.max_interesting_values,
+            p.parents,
         )?;
     }
-    require_column(&target_ref, schema.columns(&target_ref)?, target_id)?;
+    require_column(&target_ref, schema.columns(&target_ref)?, &p.target_id)?;
 
     // Build cutoff specification
-    let mut cutoffs_table_used = cutoff_times_table.map(str::to_string);
-    let cutoff_spec = if let Some(cutoff_table) = cutoff_times_table {
+    let mut cutoffs_table_used = p.cutoff_times_table.clone();
+    let cutoff_spec = if let Some(cutoff_table) = p.cutoff_times_table.as_deref() {
         let table = parse_table_ref(cutoff_table)?;
         let columns = get_table_columns(&table)?;
-        require_column(&table, &columns, target_id)?;
-        require_column(&table, &columns, cutoff_time_column)?;
+        require_column(&table, &columns, &p.target_id)?;
+        require_column(&table, &columns, &p.cutoff_time_column)?;
         CutoffSpec::PerEntity {
             table,
-            id_column: target_id.to_string(),
-            time_column: cutoff_time_column.to_string(),
+            id_column: p.target_id.clone(),
+            time_column: p.cutoff_time_column.clone(),
+            filter: None,
         }
-    } else if let Some(interval) = cutoff_interval {
-        // Kept after the build: the matrix reads from it, and REFRESH needs it
-        let table = TableRef::new("pgft", &format!("_cutoffs_{}", project_name));
-        generate_auto_cutoffs(
-            &target_ref,
-            target_id,
-            interval,
-            &relationships,
-            &schema.time_indexes,
-            &table,
-        )?;
+    } else if let Some(interval) = p.cutoff_interval.as_deref() {
+        // Kept after the build: the matrix reads from it, and build_matrix
+        // rebuilds from it
+        let table = TableRef::new("pgft", &format!("_cutoffs_{}", p.project_name));
+        if make_cutoffs {
+            generate_auto_cutoffs(
+                &target_ref,
+                &p.target_id,
+                interval,
+                &relationships,
+                &schema.time_indexes,
+                &table,
+            )?;
+        } else if !relation_exists(&table)? {
+            return Err(PgFeatureError::InvalidParameter(format!(
+                "the cutoffs {} made by synthesize_features are gone: run it again",
+                table.qualified_name()
+            )));
+        }
         cutoffs_table_used = Some(table.qualified_name());
         CutoffSpec::PerEntity {
             table,
-            id_column: target_id.to_string(),
+            id_column: p.target_id.clone(),
             time_column: "cutoff_time".to_string(),
+            filter: None,
         }
-    } else if let Some(cutoff) = cutoff_time {
-        CutoffSpec::Single(format!("'{}'::timestamptz", cutoff.to_iso_string()))
+    } else if let Some(cutoff) = p.cutoff_time.as_deref() {
+        CutoffSpec::Single(format!("'{}'::timestamptz", escape_literal(cutoff)))
     } else {
         CutoffSpec::None
     };
 
-    let pairs = if with_window_ratios {
-        ratio_pairs(&sort_windows(windows.unwrap_or(&[]))?)
+    let pairs = if p.window_ratios {
+        ratio_pairs(&sort_windows(p.windows.as_deref().unwrap_or(&[]))?)
     } else {
         Vec::new()
     };
     let features = generate_features(
         &target_ref,
-        target_id,
+        &p.target_id,
         &relationships,
         &schema,
         &GenOptions {
             agg: &agg_prims,
             trans: &trans_prims,
             wheres: &where_prims,
-            max_depth,
-            windows: windows.unwrap_or(&[]),
+            max_depth: p.max_depth,
+            windows: p.windows.as_deref().unwrap_or(&[]),
             ratio_pairs: &pairs,
             agg_trans: &agg_trans_prims,
-            parents,
-            novelty: novelty_columns,
-            deviations,
+            parents: p.parents,
+            novelty: &p.novelty_columns,
+            deviations: p.deviations,
             spatial: &spatial,
-            same: same_columns,
+            same: &p.same_columns,
         },
     )?;
 
@@ -405,108 +451,175 @@ pub(crate) fn synthesize_features_impl(
         )));
     }
 
-    let mut features = features;
-    build_matrix(
-        &target_ref,
-        target_id,
-        &features,
-        &schema,
-        &output_ref,
-        &cutoff_spec,
-        exists_behavior,
-    )?;
-    let row_count = Spi::get_one::<i64>(&format!(
-        "SELECT COUNT(*) FROM {}",
-        output_ref.sql_identifier()
-    ))?
-    .unwrap_or(0);
-    // Nothing to judge an empty matrix by: every feature would look constant
-    if prune && !features.is_empty() && row_count > 0 {
-        let has_cutoff = matches!(cutoff_spec, CutoffSpec::PerEntity { .. });
-        let stats = matrix_stats(&output_ref, target_id, has_cutoff, &features)?;
-        let keep = prune_plan(&features, &stats);
-        let dropped = keep.iter().filter(|k| !**k).count();
-        if dropped > 0 {
-            features = retain(features, &keep);
-            build_matrix(
-                &target_ref,
-                target_id,
-                &features,
-                &schema,
-                &output_ref,
-                &cutoff_spec,
-                IfExists::Replace,
-            )?;
-            pgrx::notice!(
-                "pg_feature: pruned {} constant or duplicate features, kept {}",
-                dropped,
-                features.len()
-            );
-        }
-    }
-    let generator = SqlGenerator {
-        target: &target_ref,
-        target_id,
-        features: &features,
-        time_indexes: &schema.time_indexes,
-        known_after: &schema.known_after,
+    let event_time_tick = event_time_tick(&target_ref, &p.target_id, &schema, &cutoff_spec)?;
+    Ok(Plan {
+        target: target_ref,
+        target_id: p.target_id.clone(),
+        event_time_tick,
+        output: output_ref,
+        features,
+        schema,
+        cutoff: cutoff_spec,
+        cutoffs_table: cutoffs_table_used,
+    })
+}
+
+/// Whether every cutoff is its target row's own time index (one cutoff per
+/// row, equal to it), so all-time parent aggregations can run as window
+/// aggregates: then the time index's smallest step. `None` when running
+/// aggregations are off, or the cutoffs are anything else.
+fn event_time_tick(
+    target: &TableRef,
+    target_id: &str,
+    schema: &SchemaInfo,
+    cutoff: &CutoffSpec,
+) -> Result<Option<&'static str>, PgFeatureError> {
+    let CutoffSpec::PerEntity {
+        table,
+        id_column,
+        time_column,
+        ..
+    } = cutoff
+    else {
+        return Ok(None);
     };
+    let Some(tc) = schema.time_indexes.get(target) else {
+        return Ok(None);
+    };
+    if !crate::running_aggregates_enabled() {
+        return Ok(None);
+    }
+    let tick = match schema
+        .columns(target)?
+        .iter()
+        .find(|c| &c.name == tc)
+        .map(|c| c.pg_type)
+    {
+        Some(PgType::Date) => "1 day",
+        Some(PgType::Timestamp) => "1 microsecond",
+        _ => return Ok(None),
+    };
+    let (ct_id, ct_time, t_id, t_time) = (
+        quote_identifier(id_column),
+        quote_identifier(time_column),
+        quote_identifier(target_id),
+        quote_identifier(tc),
+    );
+    let events = Spi::get_one::<bool>(&format!(
+        "SELECT NOT EXISTS (SELECT 1 FROM {ct} ct LEFT JOIN {t} t ON t.{t_id} = ct.{ct_id}
+                            WHERE ct.{ct_time} IS DISTINCT FROM t.{t_time}::timestamptz)
+            AND NOT EXISTS (SELECT 1 FROM {ct} GROUP BY {ct_id} HAVING COUNT(*) > 1)",
+        ct = table.sql_identifier(),
+        t = target.sql_identifier(),
+    ))?
+    .unwrap_or(false);
+    Ok(events.then_some(tick))
+}
 
-    // _train and _live views when using per-entity cutoffs
-    if matches!(cutoff_spec, CutoffSpec::PerEntity { .. }) {
-        for suffix in ["_train", "_live"] {
-            Spi::run(&format!(
-                "DROP VIEW IF EXISTS {}.{}",
-                quote_identifier(&output_ref.schema),
-                quote_identifier(&format!("{}{}", output_ref.name, suffix))
-            ))?;
-        }
-        Spi::run(&generator.train_view_sql(&output_ref))?;
-        Spi::run(&generator.live_view_sql(&output_ref))?;
+/// Main entry point for feature synthesis: define the features, create the
+/// (empty) matrix table, its views and catalog rows, and unless `build` is
+/// false fill the matrix in this transaction
+pub(crate) fn synthesize_features_impl(
+    p: &SynthParams,
+    if_exists: &str,
+    build: bool,
+) -> Result<SynthesisResult, PgFeatureError> {
+    let output_ref = parse_table_ref(&p.output_name)?;
+    let exists_behavior = IfExists::from_str(if_exists).ok_or_else(|| {
+        PgFeatureError::InvalidParameter(format!("Invalid if_exists: {}", if_exists))
+    })?;
+    if exists_behavior == IfExists::Error && relation_exists(&output_ref)? {
+        return Err(PgFeatureError::InvalidParameter(format!(
+            "{} already exists (use if_exists => 'replace')",
+            output_ref.qualified_name()
+        )));
     }
 
-    store_feature_definitions(project_name, &features)?;
-    store_feature_matrix_metadata(
-        project_name,
-        &target_ref,
-        target_id,
-        cutoff_time,
-        cutoffs_table_used.as_deref(),
-        cutoff_interval,
-        windows,
-        &output_ref,
-        features.len() as i32,
-        row_count,
+    let plan = plan(p, true)?;
+    for statement in missing_indexes(&plan)? {
+        pgrx::notice!(
+            "pg_feature: no index on a parent key the features read: per-row subqueries \
+             (and the _live view) scan the whole table for every row; {}",
+            statement
+        );
+    }
+    drop_output(&plan.output)?;
+    // A build of the project's previous definition means nothing now
+    Spi::run_with_args(
+        "DELETE FROM pgft.build_jobs WHERE project_name = $1",
+        &[p.project_name.as_str().into()],
     )?;
+    Spi::run(&format!(
+        "DROP TABLE IF EXISTS {}",
+        TableRef::new("pgft", &format!("_work_{}", p.project_name)).sql_identifier()
+    ))?;
+    crate::build::drop_running_tables(&p.project_name)?;
+    let generator = plan.generator();
+    Spi::run(&generator.create_matrix_sql(&plan.output, &plan.cutoff))?;
+    if plan.per_entity() {
+        create_views(&plan)?;
+    }
+    store_feature_definitions(&p.project_name, &plan.features)?;
+    store_feature_matrix_metadata(p, &plan, plan.features.len() as i32, 0)?;
 
+    let (row_count, feature_count) = if build {
+        crate::build::build_in_transaction(&p.project_name)?
+    } else {
+        (0, plan.features.len() as i32)
+    };
     Ok(SynthesisResult {
-        project_name: project_name.to_string(),
-        feature_count: features.len() as i32,
+        project_name: p.project_name.clone(),
+        feature_count,
         row_count,
         output_name: output_ref.qualified_name(),
     })
 }
 
-/// Create the matrix materialized view (replacing it with `IfExists::Replace`)
-fn build_matrix(
-    target: &TableRef,
-    target_id: &str,
-    features: &[FeatureSpec],
-    schema: &SchemaInfo,
-    output: &TableRef,
-    cutoff: &CutoffSpec,
-    if_exists: IfExists,
-) -> Result<(), PgFeatureError> {
-    let generator = SqlGenerator {
-        target,
-        target_id,
-        features,
-        time_indexes: &schema.time_indexes,
-        known_after: &schema.known_after,
-    };
-    for sql in generator.matrix_statements(output, cutoff, if_exists) {
-        Spi::run(&sql)?;
+/// `{output}_train` and `{output}_live`, (re)created for the plan's features
+pub(crate) fn create_views(plan: &Plan) -> Result<(), PgFeatureError> {
+    drop_views(&plan.output)?;
+    let generator = plan.generator();
+    Spi::run(&generator.train_view_sql(&plan.output))?;
+    Spi::run(&generator.live_view_sql(&plan.output))?;
+    Ok(())
+}
+
+pub(crate) fn drop_views(output: &TableRef) -> Result<(), PgFeatureError> {
+    for suffix in ["_train", "_live"] {
+        Spi::run(&format!(
+            "DROP VIEW IF EXISTS {}.{}",
+            quote_identifier(&output.schema),
+            quote_identifier(&format!("{}{}", output.name, suffix))
+        ))?;
     }
+    Ok(())
+}
+
+/// Drop the output, whatever kind it is (a table; a materialized view made by
+/// 0.5.0 or earlier; a view), with whatever depends on it
+fn drop_output(output: &TableRef) -> Result<(), PgFeatureError> {
+    let kind = Spi::get_one_with_args::<String>(
+        "SELECT (SELECT c.relkind::text FROM pg_class c WHERE c.oid = to_regclass($1))",
+        &[output.sql_identifier().into()],
+    )?;
+    let keyword = match kind.as_deref() {
+        None => return Ok(()),
+        Some("r") | Some("p") => "TABLE",
+        Some("m") => "MATERIALIZED VIEW",
+        Some("v") => "VIEW",
+        Some(other) => {
+            return Err(PgFeatureError::InvalidParameter(format!(
+                "{} exists and is not a table or view (relkind {})",
+                output.qualified_name(),
+                other
+            )))
+        }
+    };
+    Spi::run(&format!(
+        "DROP {} {} CASCADE",
+        keyword,
+        output.sql_identifier()
+    ))?;
     Ok(())
 }
 
@@ -528,7 +641,7 @@ const STATS_CHUNK: usize = 400;
 /// Per feature, over every matrix row: distinct values counting NULL as one,
 /// and an order-independent hash of (row, value) pairs, so two features hash
 /// alike iff (barring collisions) they agree on every row
-fn matrix_stats(
+pub(crate) fn matrix_stats(
     output: &TableRef,
     target_id: &str,
     has_cutoff: bool,
@@ -643,7 +756,44 @@ fn require_column(
     }
 }
 
-fn relation_exists(table: &TableRef) -> Result<bool, PgFeatureError> {
+/// `CREATE INDEX` statements for the child tables the features read through a
+/// parent key that no index leads with: `(key, time index)` when the table
+/// has one. A per-row subquery (and `_live`) finds a parent's rows by that key
+pub(crate) fn missing_indexes(plan: &Plan) -> Result<Vec<String>, PgFeatureError> {
+    let mut seen: Vec<(TableRef, String)> = Vec::new();
+    for f in &plan.features {
+        for r in f.path.iter().chain(f.up.iter()) {
+            let key = (r.child.clone(), r.child_column.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+    }
+    let mut statements = Vec::new();
+    for (table, column) in seen {
+        let indexed = Spi::get_one_with_args::<bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_index i
+                            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                            WHERE i.indrelid = to_regclass($1) AND a.attname = $2)",
+            &[table.sql_identifier().into(), column.as_str().into()],
+        )?
+        .unwrap_or(true);
+        if !indexed {
+            let mut cols = vec![quote_identifier(&column)];
+            if let Some(tc) = plan.schema.time_indexes.get(&table) {
+                cols.push(quote_identifier(tc));
+            }
+            statements.push(format!(
+                "CREATE INDEX ON {} ({})",
+                table.sql_identifier(),
+                cols.join(", ")
+            ));
+        }
+    }
+    Ok(statements)
+}
+
+pub(crate) fn relation_exists(table: &TableRef) -> Result<bool, PgFeatureError> {
     Ok(Spi::get_one_with_args::<bool>(
         "SELECT to_regclass($1) IS NOT NULL",
         &[table.sql_identifier().into()],
@@ -1928,10 +2078,39 @@ fn window_ratios(features: &[FeatureSpec], pairs: &[(String, String)]) -> Vec<Fe
 /// kept window ratio divides
 pub(crate) fn prune_plan(features: &[FeatureSpec], stats: &[(i64, i64)]) -> Vec<bool> {
     let mut seen = HashSet::new();
-    let mut keep: Vec<bool> = stats
+    let keep: Vec<bool> = stats
         .iter()
         .map(|&(distinct, hash)| distinct > 1 && seen.insert(hash))
         .collect();
+    with_dependencies(features, keep)
+}
+
+/// Which features `keep_features` keeps: the named ones and what they need.
+/// Err: the names that are not features of the plan, in the order given
+pub(crate) fn keep_named(
+    features: &[FeatureSpec],
+    names: &[String],
+) -> Result<Vec<bool>, Vec<String>> {
+    let known: HashSet<&str> = features.iter().map(|f| f.name.as_str()).collect();
+    let unknown: Vec<String> = names
+        .iter()
+        .filter(|n| !known.contains(n.as_str()))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(unknown);
+    }
+    let named: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let keep = features
+        .iter()
+        .map(|f| named.contains(f.name.as_str()))
+        .collect();
+    Ok(with_dependencies(features, keep))
+}
+
+/// `keep` plus the features a kept window ratio divides or a kept deviation
+/// is measured against (those are plain aggregates, so one pass suffices)
+fn with_dependencies(features: &[FeatureSpec], mut keep: Vec<bool>) -> Vec<bool> {
     for (i, f) in features.iter().enumerate() {
         if !keep[i] {
             continue;
@@ -2065,7 +2244,7 @@ pub fn window_to_suffix(window: &str) -> String {
 }
 
 /// Store feature definitions in the catalog
-fn store_feature_definitions(
+pub(crate) fn store_feature_definitions(
     project_name: &str,
     features: &[FeatureSpec],
 ) -> Result<(), PgFeatureError> {
@@ -2096,47 +2275,22 @@ fn store_feature_definitions(
     Ok(())
 }
 
-/// Store feature matrix metadata
-#[allow(clippy::too_many_arguments)]
+/// Store feature matrix metadata, with the parameters `build_matrix` plans from
 fn store_feature_matrix_metadata(
-    project_name: &str,
-    target: &TableRef,
-    target_id: &str,
-    cutoff_time: Option<TimestampWithTimeZone>,
-    cutoff_times_table: Option<&str>,
-    cutoff_interval: Option<&str>,
-    windows: Option<&[String]>,
-    output: &TableRef,
+    p: &SynthParams,
+    plan: &Plan,
     feature_count: i32,
     row_count: i64,
 ) -> Result<(), PgFeatureError> {
-    let cutoff_time_sql = match cutoff_time {
-        Some(ts) => format!("'{}'::timestamptz", ts.to_iso_string()),
-        None => "NULL".to_string(),
-    };
-    let cutoff_table_sql = match cutoff_times_table {
-        Some(table) => format!("'{}'", escape_literal(table)),
-        None => "NULL".to_string(),
-    };
-    let cutoff_interval_sql = match cutoff_interval {
-        Some(interval) => format!("'{}'", escape_literal(interval)),
-        None => "NULL".to_string(),
-    };
-    let windows_sql = match windows {
-        Some(wins) if !wins.is_empty() => {
-            let escaped: Vec<String> = wins.iter().map(|w| escape_literal(w)).collect();
-            format!("ARRAY['{}']", escaped.join("','"))
-        }
-        _ => "NULL".to_string(),
-    };
-
-    let sql = format!(
+    let params = serde_json::to_string(p)
+        .map_err(|e| PgFeatureError::FeatureGenError(format!("params: {}", e)))?;
+    Spi::run_with_args(
         r#"
         INSERT INTO pgft.feature_matrices
             (project_name, target_schema, target_table, target_id_column,
              cutoff_time, cutoff_times_table, cutoff_interval, windows,
-             output_schema, output_name, output_type, feature_count, row_count)
-        VALUES ('{}', '{}', '{}', '{}', {}, {}, {}, {}, '{}', '{}', 'materialized_view', {}, {})
+             output_schema, output_name, output_type, feature_count, row_count, params)
+        VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9, $10, 'table', $11, $12, $13::jsonb)
         ON CONFLICT (project_name)
         DO UPDATE SET
             target_schema = EXCLUDED.target_schema,
@@ -2151,22 +2305,38 @@ fn store_feature_matrix_metadata(
             output_type = EXCLUDED.output_type,
             feature_count = EXCLUDED.feature_count,
             row_count = EXCLUDED.row_count,
+            params = EXCLUDED.params,
             created_at = NOW()
         "#,
-        escape_literal(project_name),
-        escape_literal(&target.schema),
-        escape_literal(&target.name),
-        escape_literal(target_id),
-        cutoff_time_sql,
-        cutoff_table_sql,
-        cutoff_interval_sql,
-        windows_sql,
-        escape_literal(&output.schema),
-        escape_literal(&output.name),
-        feature_count,
-        row_count
-    );
-    Spi::run(&sql)?;
+        &[
+            p.project_name.clone().into(),
+            plan.target.schema.clone().into(),
+            plan.target.name.clone().into(),
+            p.target_id.clone().into(),
+            p.cutoff_time.clone().into(),
+            plan.cutoffs_table.clone().into(),
+            p.cutoff_interval.clone().into(),
+            p.windows.clone().filter(|w| !w.is_empty()).into(),
+            plan.output.schema.clone().into(),
+            plan.output.name.clone().into(),
+            feature_count.into(),
+            row_count.into(),
+            params.into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record a built matrix's row and feature counts
+pub(crate) fn update_matrix_counts(
+    project_name: &str,
+    feature_count: i32,
+    row_count: i64,
+) -> Result<(), PgFeatureError> {
+    Spi::run_with_args(
+        "UPDATE pgft.feature_matrices SET feature_count = $2, row_count = $3 WHERE project_name = $1",
+        &[project_name.into(), feature_count.into(), row_count.into()],
+    )?;
     Ok(())
 }
 
@@ -3077,6 +3247,33 @@ mod tests {
     }
 
     #[test]
+    fn test_keep_named_keeps_the_named_and_what_they_need() {
+        let mut dev = spec("dev", None);
+        dev.deviation = Some((2, Some(3)));
+        let f = vec![
+            spec("a", None),
+            spec("b", None),
+            spec("mean", None),
+            spec("std", None),
+            dev,
+            spec("r", Some((0, 1))),
+        ];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            keep_named(&f, &names(&["a", "dev"])),
+            Ok(vec![true, false, true, true, true, false])
+        );
+        assert_eq!(
+            keep_named(&f, &names(&["r"])),
+            Ok(vec![true, true, false, false, false, true])
+        );
+        assert_eq!(
+            keep_named(&f, &names(&["a", "nope", "gone"])),
+            Err(names(&["nope", "gone"]))
+        );
+    }
+
+    #[test]
     fn test_prune_keeps_what_a_kept_ratio_needs() {
         let f = vec![
             spec("a", None),
@@ -3679,6 +3876,10 @@ mod tests {
             features: &f,
             time_indexes: &schema.time_indexes,
             known_after: &schema.known_after,
+            event_time_tick: None,
+            running_tables: None,
+            restrict_running: false,
+            duckdb: false,
         }
         .select_query(&crate::sql_gen::CutoffSpec::Single("'2024-01-01'".into()));
         // within: lateral, geometry transformed to geography, NULL when the row has no location
@@ -3770,6 +3971,10 @@ mod tests {
             features: &f,
             time_indexes: &schema.time_indexes,
             known_after: &schema.known_after,
+            event_time_tick: None,
+            running_tables: None,
+            restrict_running: false,
+            duckdb: false,
         }
         .select_query(&crate::sql_gen::CutoffSpec::None);
         assert!(

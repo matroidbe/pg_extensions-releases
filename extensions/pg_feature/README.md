@@ -183,7 +183,7 @@ SELECT * FROM pgft.synthesize_features(
     output_name := 'public.churn_features'
 );
 -- Creates:
---   churn_features (materialized view) - refresh with REFRESH MATERIALIZED VIEW
+--   churn_features (table) - rebuild with CALL pgft.build_matrix('churn_model')
 --   churn_features_train (view) - excludes cutoff_time, ML ready
 --   churn_features_live (view) - uses now() as cutoff for inference
 ```
@@ -203,7 +203,7 @@ SELECT * FROM pgft.synthesize_features(
   time_since_first` (the time ones only for children with a time index)
 - `trans_primitives TEXT[] DEFAULT NULL` - Transform primitives (see [Primitives](#primitives))
 - `max_depth INTEGER DEFAULT NULL` - Maximum feature depth (0-2; deeper behaves as 2)
-- `output_name TEXT DEFAULT NULL` - Name for output materialized view
+- `output_name TEXT DEFAULT NULL` - Name for the output table (the matrix)
 - `if_exists TEXT DEFAULT 'error'` - 'error' or 'replace'
 - `max_interesting_values INTEGER DEFAULT 0` - Turns on [conditional aggregations](#conditional-aggregations):
   up to this many values per categorical child column (0 = off)
@@ -220,6 +220,8 @@ SELECT * FROM pgft.synthesize_features(
   the parent's history, e.g. `amount_ZSCORE_accounts_events_30d`; needs `parents`
 - `ignore_columns TEXT[] DEFAULT NULL` - Columns no primitive reads, as `'table.column'` or
   `'schema.table.column'`: labels, and anything known only after the fact. Unknown columns are an error
+- `build BOOLEAN DEFAULT true` - Build the matrix now, in this transaction. `false` defines the features
+  and creates the empty matrix and its views; fill it with [`build_matrix`](#build_matrix)
 
 Pass at most one of `cutoff_time`, `cutoff_times_table` and `cutoff_interval`. `cutoff_interval` and
 every entry of `windows` must be positive intervals. The cutoff table needs the `target_id` column and
@@ -228,8 +230,9 @@ the `cutoff_time_column`.
 **Returns:** `TABLE (project_name, feature_count, row_count, output_name)`
 
 **Output Objects (when using per-entity cutoffs):**
-- `{output_name}` - Materialized view with `cutoff_time` column (for train/test splitting, refresh with `REFRESH MATERIALIZED VIEW`)
-- `{output_name}_train` - View selecting from materialized view, excluding `cutoff_time` (ML ready, use `SELECT *`)
+- `{output_name}` - Table with a `cutoff_time` column (for train/test splitting; rebuild with
+  `CALL pgft.build_matrix(project)`). 0.5.0 made it a materialized view; `if_exists => 'replace'` replaces one
+- `{output_name}_train` - View selecting from the matrix, excluding `cutoff_time` (ML ready, use `SELECT *`)
 - `{output_name}_live` - View with `cutoff = now()` (for real-time inference). Computed with exactly the
   same SQL expressions as the matrix, so a model scores on the features it was trained on
 
@@ -401,6 +404,19 @@ SELECT * FROM pgft.synthesize_features(
 - **`num_unique` of foreign keys**: `num_unique` counts a child's foreign keys to other tables (never the
   key being aggregated over), so merchants per customer, accounts per device.
 - Events at exactly the cutoff count as before it, so several events in the same instant see each other.
+- **Running aggregations.** When every cutoff is its event's own time (one cutoff per event, as above),
+  the all-time parent aggregations over the events themselves (`count, sum, mean, std, min, max,
+  num_unique, percent_true, time_since_last, time_since_first, avg_time_between`, conditional ones and
+  novelty counts) are computed as window functions: one sorted pass per parent instead of a scan of
+  its whole history per event (n²/2 rows for a parent with n events). Over a window, `count, sum,
+  mean, std, percent_true, time_since_last` and novelty counts run the same way. Same values; `std`
+  and windowed means may differ in the last digits. Windowed `min`, `max`, `num_unique`,
+  `time_since_first` and `avg_time_between`, `median`,
+  `mode`, `first`, `last`, `trend` and `_live` keep the per-row subquery.
+  `SET pg_feature.running_aggregates = off` turns it off.
+- **Indexes.** The per-row subqueries (and `_live`) find a parent's events by its key: without an
+  index on it they scan the whole table for every row. `synthesize_features` names the missing ones
+  in a NOTICE, e.g. `CREATE INDEX ON public.events (account_id, ts)`.
 
 ### Geographic features
 
@@ -485,6 +501,122 @@ Ratios come last in the matrix.
 A feature a kept window ratio is computed from is always kept. No label is involved, so this is safe
 to run before training. Correlation-based selection, which needs cross-validation, belongs in the
 modelling step.
+
+### build_matrix
+
+Builds (or rebuilds) a project's matrix in batches, on several sessions at once. With one cutoff per
+event, every row aggregates its parents' history; one statement over millions of cutoffs runs on one
+core for a long time, in one transaction. `build_matrix` commits each batch, reports progress, and
+resumes where it stopped.
+
+```sql
+SELECT * FROM pgft.synthesize_features(project_name := 'fraud', target_table := 'transactions',
+    target_id := 'tx_id', cutoff_times_table := 'tx_cutoffs', windows := ARRAY['1 day', '7 days'],
+    parents := true, build := false);              -- define features; empty matrix and views
+CALL pgft.build_matrix('fraud', workers => 8, batch_size => 5000);
+-- NOTICE:  pg_feature: 43 of 81 batches, 215000 rows (2229 rows/s)
+-- NOTICE:  pg_feature: built 400004 rows of 105 features for 'fraud'
+```
+
+**Parameters:**
+- `project_name TEXT` - A project made by `synthesize_features` (0.6.0 or later)
+- `workers INTEGER DEFAULT 4` - Sessions building batches: this one and `workers - 1` background workers
+  (as many as free `max_worker_processes` slots allow)
+- `batch_size BIGINT DEFAULT 10000` - Cutoffs per batch (each batch is one transaction)
+- `restart BOOLEAN DEFAULT false` - Empty the matrix and start over instead of resuming
+
+- The features are generated again from the project's stored parameters; if a defined feature can no
+  longer be generated (a column, relationship or time index changed), the build stops: run
+  `synthesize_features` again.
+- A failing batch stops the build and raises its error; `CALL build_matrix` again resumes, rebuilding only
+  the failed and unfinished batches. Cancelling the `CALL` stops its workers after their current batch.
+- `prune` happens when the build is done: the dropped features' columns are dropped from the matrix.
+- Progress is in `pgft.build_jobs` and `pgft.build_batches` (status, rows, error, and `built_by`: the
+  backend that built each batch).
+- Run it outside a transaction block: it commits after every batch.
+
+**In the background:** `start_build` takes the same arguments, plans the build and returns; a background
+coordinator builds it once your transaction commits. Follow it from any session:
+
+```sql
+SELECT pgft.start_build('fraud', workers => 8, batch_size => 5000);
+SELECT * FROM pgft.build_status('fraud');
+--  project_name | status  |  phase  | batches_done | batches_total | rows_built | rows_per_second | elapsed  |   eta    | active_builders | error
+--  fraud        | running | batches |           43 |            81 |     215000 |          2229.0 | 00:01:36 | 00:01:25 |               7 |
+SELECT pgft.stop_build('fraud');   -- stops now (batches in progress roll back): status 'stopped'
+SELECT pgft.start_build('fraud');  -- resumes
+```
+
+`status` is `running`, `stopped` (its coordinator is gone: resume with `start_build` or `CALL
+build_matrix`), `failed` (with `error`) or `done`. `phase` says where a build is: `planning`,
+`running aggregates` (event logs: each parent's history, computed once, one parent per builder at a
+time; with cutoffs for a part of the events, only their parents), `batches`, `finishing`
+(pruning) or `done`; rate and ETA are those of the batches. Pruning statistics are collected by the
+batches, so finishing takes seconds. Defining the project again with
+`synthesize_features` clears its build.
+
+On 400k card transactions (Sparkov) with 112 features: 81 batches on 7 sessions in 3.5 minutes, plus
+1.5 minutes of pruning statistics; the single-statement build ran for over 35 minutes without finishing.
+
+### export_matrix
+
+For feature experiments, the matrix doesn't need to be a table: `export_matrix` computes it with an
+embedded DuckDB and writes it, with columns of the target (the label, base columns), as an Arrow IPC
+file. pg_augur trains on such a file memory-mapped (`data: "/path/matrix.arrow"`). Once the useful
+features are known, keep them (`keep_features`) and build the matrix table (and `_live`) with
+`build_matrix` or `start_build`. Design: [duckdb-engine](../../design/pg_feature/duckdb-engine.md).
+
+```sql
+SELECT * FROM pgft.synthesize_features('ukpp', 'sales', 'sale_id', ..., build => false);
+SELECT pgft.export_matrix('ukpp', export_columns => ARRAY['log_price', 'easting', 'northing']);
+-- NOTICE:  pg_feature: read 1042583 rows of 2 tables into Arrow in 0.5s; computing with DuckDB
+-- $PGDATA/pg_feature/<database>/ukpp/matrix.arrow (and matrix.sql, the SQL DuckDB ran)
+```
+
+**Parameters:** `project_name`, `export_columns TEXT[] DEFAULT '{}'` (target columns added to the
+file), `threads INT DEFAULT 0` (0 = every core). **Returns** the file's path.
+
+- The same features and values as `build_matrix` (parity tests over every primitive); event-time
+  cutoffs run as window functions, where DuckDB also slides windowed `min`, `max` and
+  `num_unique`.
+- The input tables are read in the current snapshot straight into Arrow; the rows are ordered by
+  id and cutoff time, so a positional split of the file is stable.
+- Needs `pg_write_server_files`. Spatial features stay on `build_matrix`.
+- `pg_feature.duckdb_memory_limit` (default: a quarter of the machine's memory) is all DuckDB may
+  use: an export that needs more fails, with what to do (more memory, a sample of the cutoffs, or
+  spilling). `pg_feature.duckdb_spill_limit` (default `0`, off) lets it spill that much to disk,
+  slower; a NOTICE says how much it spilled, and the spill files are removed when the export ends.
+  `pg_feature.export_dir` (default `$PGDATA/pg_feature`).
+- A cancel returns at once and leaves no file.
+
+On UK Price Paid's SW and SE London areas (982k sales, 61k model rows, 108 features): 7.8 seconds,
+where `build_matrix` needs 38.
+
+### keep_features
+
+Keep only some of a project's features: the ones a model found useful, after a feature experiment.
+
+```sql
+-- pg_augur's ranking of the exported matrix (`explain`), the top 30 kept
+SELECT pgft.keep_features('ukpp', ARRAY(
+    SELECT s.entry->>'feature'
+    FROM pgaugur.experiment($augur$ ... explain xgboost_reg $augur$) e,
+         jsonb_array_elements(e.metrics->'shap') WITH ORDINALITY s(entry, rank)
+    WHERE e.action = 'explain'
+      AND s.entry->>'feature' IN (SELECT feature_name FROM pgft.list_features('ukpp'))
+    ORDER BY s.rank LIMIT 30));
+SELECT pgft.start_build('ukpp');   -- computes only those
+```
+
+**Parameters:** `project_name`, `features TEXT[]`. **Returns** how many features are kept.
+
+- Also keeps what a kept window ratio divides and what a kept deviation is measured against
+  (with a NOTICE).
+- The other features' columns leave the matrix and its views; the kept columns keep their
+  values (nothing is recomputed). Later builds and exports compute only the kept features.
+- A name that is not a feature of the project is an error that lists it; so is an empty list,
+  and a build that is running (stop it first).
+- `synthesize_features` again defines every feature again.
 
 ### make_temporal_cutoffs
 
@@ -595,4 +727,7 @@ SET pg_feature.default_depth = 2;
 SET pg_feature.default_agg_primitives = 'sum,mean,count,min,max';
 SET pg_feature.default_trans_primitives = 'year,month,day';
 SET pg_feature.max_features = 500;
+SET pg_feature.running_aggregates = on;  -- event-time parent aggregations as window functions
+SET pg_feature.duckdb_memory_limit = '8GB';  -- export_matrix's DuckDB (default: a quarter of RAM)
+SET pg_feature.export_dir = '/srv/features';  -- where export_matrix writes (superuser)
 ```

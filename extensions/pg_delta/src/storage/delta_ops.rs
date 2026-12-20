@@ -28,7 +28,8 @@ fn delta_type_to_arrow(dt: &DeltaDataType) -> ArrowDataType {
                 // Always use UTC timezone to avoid Delta Lake writer v7+ feature requirements
                 ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
             }
-            PrimitiveType::Decimal(_, _) => ArrowDataType::Float64, // Simplified
+            PrimitiveType::Decimal(_) => ArrowDataType::Float64, // Simplified
+            _ => ArrowDataType::Utf8,                            // void, intervals: as string
         },
         _ => ArrowDataType::Utf8, // Complex types as string fallback
     }
@@ -77,11 +78,11 @@ pub fn read_delta_to_postgres(
     let rows_inserted = runtime.block_on(async {
         // Open the Delta table
         let table = if let Some(v) = version {
-            deltalake::open_table_with_version(uri, v)
+            deltalake::open_table_with_version(super::table_url(uri)?, v as u64)
                 .await
                 .map_err(|e| format!("Failed to open Delta table at version {}: {}", v, e))?
         } else {
-            deltalake::open_table_with_storage_options(uri, storage_options)
+            deltalake::open_table_with_storage_options(super::table_url(uri)?, storage_options)
                 .await
                 .map_err(|e| format!("Failed to open Delta table: {}", e))?
         };
@@ -91,7 +92,7 @@ pub fn read_delta_to_postgres(
             .snapshot()
             .map_err(|e| format!("Failed to get snapshot: {}", e))?
             .schema();
-        let arrow_schema = delta_schema_to_arrow(delta_schema);
+        let arrow_schema = delta_schema_to_arrow(&delta_schema);
 
         // Create or truncate the target table
         prepare_target_table(pg_table, &arrow_schema, mode)?;
@@ -161,11 +162,16 @@ pub fn write_postgres_to_delta(
 
     // Try to get existing table schema (for proper column naming when appending)
     let existing_schema: Option<ArrowSchema> = runtime.block_on(async {
-        match deltalake::open_table_with_storage_options(uri, storage_options.clone()).await {
+        match deltalake::open_table_with_storage_options(
+            super::table_url(uri).ok()?,
+            storage_options.clone(),
+        )
+        .await
+        {
             Ok(table) => {
                 // Convert Delta schema to Arrow schema
-                let delta_schema = table.get_schema().ok()?;
-                Some(delta_schema_to_arrow(delta_schema))
+                let delta_schema = table.snapshot().ok()?.schema();
+                Some(delta_schema_to_arrow(&delta_schema))
             }
             Err(_) => None,
         }
@@ -200,16 +206,21 @@ pub fn write_postgres_to_delta(
 
     let result = runtime.block_on(async {
         // Try to open existing table or create new one
-        let table = match deltalake::open_table_with_storage_options(uri, storage_options.clone())
-            .await
+        let table = match deltalake::open_table_with_storage_options(
+            super::table_url(uri)?,
+            storage_options.clone(),
+        )
+        .await
         {
             Ok(t) => t,
             Err(_) => {
                 // Create new table
-                let ops =
-                    deltalake::DeltaOps::try_from_uri_with_storage_options(uri, storage_options)
-                        .await
-                        .map_err(|e| format!("Failed to create DeltaOps: {}", e))?;
+                let ops = deltalake::DeltaTable::try_from_url_with_storage_options(
+                    super::new_table_url(uri)?,
+                    storage_options,
+                )
+                .await
+                .map_err(|e| format!("Failed to open Delta table location: {}", e))?;
 
                 ops.create()
                     .with_columns(schema_to_delta_columns(&schema))
@@ -224,7 +235,7 @@ pub fn write_postgres_to_delta(
             _ => deltalake::protocol::SaveMode::Append,
         };
 
-        deltalake::DeltaOps(table)
+        table
             .write(batches)
             .with_save_mode(save_mode)
             .await
@@ -255,15 +266,16 @@ pub fn get_delta_info(uri: &str) -> pgrx::JsonB {
         .expect("Failed to create tokio runtime");
 
     let info = runtime.block_on(async {
-        let table = deltalake::open_table_with_storage_options(uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table =
+            deltalake::open_table_with_storage_options(super::table_url(uri)?, storage_options)
+                .await
+                .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
         let snapshot = table
             .snapshot()
             .map_err(|e| format!("Failed to get snapshot: {}", e))?;
 
-        let version = table.version();
+        let version = super::table_version(&table);
         let files: Vec<_> = table
             .get_file_uris()
             .map_err(|e| format!("Failed to get file URIs: {}", e))?
@@ -277,10 +289,10 @@ pub fn get_delta_info(uri: &str) -> pgrx::JsonB {
         Ok::<serde_json::Value, String>(serde_json::json!({
             "version": version,
             "num_files": num_files,
-            "name": metadata.name,
-            "description": metadata.description,
-            "partition_columns": metadata.partition_columns,
-            "created_at": metadata.created_time,
+            "name": metadata.name(),
+            "description": metadata.description(),
+            "partition_columns": metadata.partition_columns(),
+            "created_at": metadata.created_time(),
         }))
     });
 
@@ -303,9 +315,10 @@ pub fn get_delta_schema(uri: &str) -> pgrx::JsonB {
         .expect("Failed to create tokio runtime");
 
     let schema_json = runtime.block_on(async {
-        let table = deltalake::open_table_with_storage_options(uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table =
+            deltalake::open_table_with_storage_options(super::table_url(uri)?, storage_options)
+                .await
+                .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
         let snapshot = table
             .snapshot()
@@ -349,17 +362,18 @@ pub fn get_delta_history(uri: &str, limit: i32) -> pgrx::JsonB {
         .expect("Failed to create tokio runtime");
 
     let history_json = runtime.block_on(async {
-        let table = deltalake::open_table_with_storage_options(uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table =
+            deltalake::open_table_with_storage_options(super::table_url(uri)?, storage_options)
+                .await
+                .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
-        let history = table
-            .history(Some(limit as usize))
-            .await
-            .map_err(|e| format!("Failed to get history: {}", e))?;
+        let history: Vec<_> =
+            futures::TryStreamExt::try_collect(table.history(Some(limit as usize)))
+                .await
+                .map_err(|e| format!("Failed to get history: {}", e))?;
 
         // Get current table version to calculate version numbers
-        let current_version = table.version();
+        let current_version = super::table_version(&table);
         let entries: Vec<serde_json::Value> = history
             .iter()
             .enumerate()
@@ -404,7 +418,13 @@ pub fn test_storage_connectivity(uri: &str) -> pgrx::JsonB {
         let mut error_message: Option<String> = None;
 
         // Try to open the table
-        match deltalake::open_table_with_storage_options(uri, storage_options).await {
+        let opened = match super::table_url(uri) {
+            Ok(url) => deltalake::open_table_with_storage_options(url, storage_options)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        match opened {
             Ok(table) => {
                 can_list = true;
 
@@ -421,7 +441,10 @@ pub fn test_storage_connectivity(uri: &str) -> pgrx::JsonB {
             Err(e) => {
                 // Check if it's a "not found" error (table doesn't exist yet)
                 let err_str = e.to_string();
-                if err_str.contains("not found") || err_str.contains("NotFound") {
+                if err_str.contains("not found")
+                    || err_str.contains("NotFound")
+                    || err_str.contains("does not exist")
+                {
                     can_list = true; // We can list, but table doesn't exist
                     error_message = Some("Table does not exist (can be created)".to_string());
                 } else {
@@ -1063,24 +1086,22 @@ pub fn create_managed_table(
 
     let result = runtime.block_on(async {
         // Open the Delta table
-        let table = deltalake::open_table_with_storage_options(uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table =
+            deltalake::open_table_with_storage_options(super::table_url(uri)?, storage_options)
+                .await
+                .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
-        let delta_version = table.version();
+        let delta_version = super::table_version(&table);
 
         // Get schema
         let snapshot = table
             .snapshot()
             .map_err(|e| format!("Failed to get snapshot: {}", e))?;
         let delta_schema = snapshot.schema();
-        let arrow_schema = delta_schema_to_arrow(delta_schema);
+        let arrow_schema = delta_schema_to_arrow(&delta_schema);
 
         // Get partition columns
-        let metadata = table
-            .metadata()
-            .map_err(|e| format!("Failed to get metadata: {}", e))?;
-        let partition_columns = metadata.partition_columns.clone();
+        let partition_columns = snapshot.metadata().partition_columns().to_vec();
 
         // Create the Postgres table
         prepare_target_table(pg_table, &arrow_schema, "replace")?;
@@ -1194,11 +1215,12 @@ fn refresh_managed_table_inner(pg_table: &str, full_refresh: bool) -> i64 {
 
     let result = runtime.block_on(async {
         // Open the Delta table
-        let table = deltalake::open_table_with_storage_options(&uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table =
+            deltalake::open_table_with_storage_options(super::table_url(&uri)?, storage_options)
+                .await
+                .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
-        let latest_version = table.version();
+        let latest_version = super::table_version(&table);
 
         // Check if there are changes
         if !full_refresh && latest_version <= current_version {
@@ -1215,7 +1237,7 @@ fn refresh_managed_table_inner(pg_table: &str, full_refresh: bool) -> i64 {
             .snapshot()
             .map_err(|e| format!("Failed to get snapshot: {}", e))?;
         let delta_schema = snapshot.schema();
-        let arrow_schema = delta_schema_to_arrow(delta_schema);
+        let arrow_schema = delta_schema_to_arrow(&delta_schema);
 
         // Get all files
         let files: Vec<_> = table
@@ -2139,9 +2161,12 @@ fn do_export(
         let total_rows: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
         // Create or open the Delta table
-        let ops = deltalake::DeltaOps::try_from_uri_with_storage_options(uri, storage_options)
-            .await
-            .map_err(|e| format!("Failed to create DeltaOps: {}", e))?;
+        let ops = deltalake::DeltaTable::try_from_url_with_storage_options(
+            super::new_table_url(uri)?,
+            storage_options,
+        )
+        .await
+        .map_err(|e| format!("Failed to open Delta table location: {}", e))?;
 
         // Write with partition columns if specified
         let write_builder = ops
@@ -2158,7 +2183,7 @@ fn do_export(
             .await
             .map_err(|e| format!("Failed to write to Delta: {}", e))?;
 
-        let new_version = table.version();
+        let new_version = super::table_version(&table);
 
         // Update tracking info
         update_export_tracking(pg_table, new_version, max_tracking_value.as_deref())?;
@@ -2225,12 +2250,15 @@ fn do_incremental_export(
         let total_rows: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
 
         // Open existing Delta table
-        let table = deltalake::open_table_with_storage_options(uri, storage_options.clone())
-            .await
-            .map_err(|e| format!("Failed to open Delta table: {}", e))?;
+        let table = deltalake::open_table_with_storage_options(
+            super::table_url(uri)?,
+            storage_options.clone(),
+        )
+        .await
+        .map_err(|e| format!("Failed to open Delta table: {}", e))?;
 
         // Append new data
-        let write_builder = deltalake::DeltaOps(table)
+        let write_builder = table
             .write(batches)
             .with_save_mode(deltalake::protocol::SaveMode::Append);
 
@@ -2244,7 +2272,7 @@ fn do_incremental_export(
             .await
             .map_err(|e| format!("Failed to write to Delta: {}", e))?;
 
-        let new_version = table.version();
+        let new_version = super::table_version(&table);
 
         // Update tracking info
         update_export_tracking(pg_table, new_version, max_tracking_value.as_deref())?;

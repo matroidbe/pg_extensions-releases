@@ -4,7 +4,137 @@ All notable changes to this repository. A release tag (`vX.Y.Z`) names a
 snapshot of the whole repo; each extension also carries its own version in its
 `Cargo.toml` (`default_version` in the control file).
 
-## Unreleased
+## v0.9.0 — 2026-12-19
+
+Extension versions: pg_ortools 0.4.0, pg_feature 0.6.0, pg_delta 0.3.5, pg_streaming 0.3.7.
+
+### Added
+- **pg_ortools 0.4.0: a language for optimisation models.** Sets are SQL
+  queries; variables, constraints and goals range over their rows:
+  `constraint staffed: for s in shift: exactly_one(e in employee: works[e, s])`.
+  `create_model` stores a version, `solve_model` returns the plan as rows that
+  join back to the tables, `explain_model` shows sizes, ignored rows and which
+  solvers take the model, and `solve_model_text` solves without storing. Goals
+  have priorities; one that ran out of time keeps counting while later ones are
+  settled. An infeasible model names the constraints that clash. See
+  design/pg_ortools/model.md.
+- **pg_ortools 0.4.0: replanning.** A `replan` block says what the plan is now,
+  what may no longer move and what a change costs. `replan_model` returns the
+  differences as a proposal, and `check_proposal` refuses it once the plan has
+  changed since.
+- **pg_ortools 0.4.0: schedules in the model language.** `interval run[s in
+  step]: s.minutes within 0 .. 90` is a task, and `running(...) <= cooks` a
+  station. `auto` gives such a model to Pumpkin, now 0.5, which reads the same
+  model as the other solvers; the `cp_*` functions use it too.
+- **pg_ortools 0.4.0: microlp**, a MIP solver in Rust, by name
+  (`solver => 'microlp'`). `ortools_core` can be built with it alone, without the
+  C++ of HiGHS (`--no-default-features --features microlp`).
+- **pg_ortools 0.4.0: models in the background.** `solve_model_async` reads the
+  rows with the caller's rights and returns a job; the worker solves it without
+  running any of the model's SQL. `model_result(job)` gives the result.
+- **pg_feature 0.6.0: batched, parallel, resumable matrix builds.**
+  `synthesize_features(..., build => false)` defines the features and creates
+  the empty matrix; `CALL pgft.build_matrix(project, workers, batch_size)`
+  fills it in batches of cutoffs, one transaction each, on the calling session
+  and dynamic background workers, with progress NOTICEs. A failing batch
+  stops the build with its error; calling again resumes.
+  `pgft.start_build` does it in the background (it plans and returns; the
+  build starts when the transaction commits), `pgft.build_status(project)`
+  reports status, batches, rows, rows/s, elapsed time and an ETA from any
+  session, `pgft.stop_build` stops it at once for a later resume (the
+  batches in progress roll back). Build processes end on SIGTERM inside a
+  statement too, so they never hold up a server shutdown.
+  **Running aggregations**: with one cutoff per event at its own time, the
+  all-time parent aggregations over the events themselves run as window
+  functions (one sorted pass per parent) instead of rescanning each parent's
+  history per event, n²/2 rows for a parent of n events; same values
+  (`pg_feature.running_aggregates`, on by default). Windowed `count`, `sum`,
+  `mean`, `std`, `percent_true` and `time_since_last` run in the same pass,
+  summed in `numeric` so the frames slide in linear time (a `float8` sum
+  has no inverse transition: Postgres re-adds the frame for every row).
+  `start_build`'s coordinator and workers compute the running tables
+  together, one parent group per process at a time; with cutoffs for under
+  half the events, the groups read only those events' parents. A child
+  table without an index on its parent key gets a NOTICE with the
+  `CREATE INDEX` it needs (the per-row subqueries and `_live` scan it
+  whole otherwise).
+  `build_status` shows the phase (`planning`, `running aggregates`,
+  `batches`, `finishing`, `done`); the batches collect the pruning
+  statistics, so finishing no longer scans the whole matrix. On 400k Sparkov
+  transactions it builds in 3.5 minutes where the single statement ran for
+  over 35 without finishing (PostgreSQL does not run the matrix's lateral
+  subqueries in parallel workers).
+
+- **pg_feature 0.6.0: `export_matrix`, a DuckDB engine for feature
+  experiments.** `pgft.export_matrix(project, export_columns)` computes the
+  project's matrix with an embedded DuckDB and writes it, with the target's
+  `export_columns`, as an Arrow IPC file that pg_augur trains on
+  memory-mapped. The same values as `build_matrix` (parity tests over every
+  primitive); the input is read straight into Arrow by a DestReceiver; a
+  cancel returns at once. `pg_feature.duckdb_memory_limit` (default a
+  quarter of RAM) and `pg_feature.export_dir`. An export that needs more
+  memory fails and says what to do (more memory, a sample of the cutoffs,
+  or spilling); it spills to disk only up to `pg_feature.duckdb_spill_limit`
+  (default `0`, off), with a NOTICE of how much, and its spill files go with
+  it (a cancelled export used to leave tens of GB behind).
+  Windowed `num_unique` runs as a DuckDB window aggregate (it was a lateral
+  join, quadratic in a parent's rows), and a running group of more than 16
+  features is computed in chunks of 16: IEEE-CIS (590k transactions, 224
+  features) needed over 30 GB, and spilled 70 GB before. On 982k UK sales (108
+  features, 61k rows): 7.8 s. Design: `design/pg_feature/duckdb-engine.md`.
+
+- **pg_feature 0.6.0: `keep_features`.** `pgft.keep_features(project,
+  features)` keeps only the named features (and what a kept window ratio or
+  deviation is computed from): the rest leave the matrix and its views, with
+  nothing recomputed, and later builds compute only those. For the features
+  a feature experiment found useful (pg_augur's `explain` ranking).
+
+### Changed
+- **DuckDB 2.0.1, deltalake 1.1.** pg_feature's DuckDB engine moves from
+  DuckDB 1.2.2 to 2.0.1 (`duckdb` 1.20001, arrow 60) and drops its 1.2
+  workarounds (the C API to interrupt a query, 2048-row appends). Olist's
+  matrix for 500 orders: 616 s on 1.2.2; all 95,818 orders on 2.0.1: 7 s.
+  Home Credit (307k applicants, 58M input rows, 451 features), which spilled
+  tens of GB on 1.2.2: 28 s. pg_delta 0.3.5 moves to `deltalake` 1.1 (from 0.22), arrow 59
+  and object_store 0.13, which let the workspace take a `chrono` >= 0.4.40;
+  pg_streaming 0.3.7's `parquet` parser to parquet 59.
+- **pg_feature 0.6.0**: the matrix is a table instead of a materialized
+  view; `CALL pgft.build_matrix(project)` replaces `REFRESH MATERIALIZED
+  VIEW`, and `if_exists => 'replace'` replaces a 0.5.0 materialized view.
+  `prune` drops the pruned features' columns instead of building the matrix a
+  second time. `synthesize_features` stores its arguments
+  (`feature_matrices.params`) so a build can plan again; projects made before
+  0.6.0 need `synthesize_features` again before `build_matrix`.
+
+### Fixed
+- **pg_ortools 0.4.0: no plans that silently ignore rules.** MIP read only
+  linear rules and local search only typed constraints, and `auto` chose between
+  them by size alone. Every solver now reads both forms, and pins. **This can
+  turn a wrong plan into an error**: a problem that relied on a rule being
+  ignored will honour it or fail. An objective given in both forms must be the
+  same goal.
+- **pg_ortools 0.4.0: a pin keeps its place.** Local search froze a pinned item
+  wherever it had first put it, and MIP ignored pins.
+- **pg_ortools 0.4.0: `group_balance` needs `groups`**, the group of each item.
+  It took the name of a column it could not read, and was then ignored.
+- **pg_ortools 0.4.0: a faster local search**, on the shared model. It takes any
+  linear rule and a cost per pair, starts from the current plan given to
+  `pin_current`, and can be cancelled. Solutions no longer have `iterations`.
+- **pg_ortools 0.4.0: `auto` uses MIP up to 200,000 variables** (was 500):
+  HiGHS proved the optimum of a 144,000-variable roster in 10 s.
+- **pg_ortools 0.4.0: "infeasible" names the rule** when one can never hold.
+- **pg_ortools 0.4.0: the time limit applies to MIP.** `solver_time_limit` and a
+  job's `time_limit_seconds` never reached HiGHS. It now stops there with the
+  best solution found, or an error when it has none.
+- **pg_ortools 0.4.0: statuses say what was proven.** A MIP solution without a
+  proof (time limit, greedy) is `FEASIBLE`, not `OPTIMAL`; local search that
+  finds nothing is `UNKNOWN`, not `INFEASIBLE`.
+- **pg_ortools 0.4.0: MIP plans are checked before they are returned.** Every plan
+  is tested against the problem's bounds and constraints; one that breaks a rule
+  is an error naming it. `ortools_core` now solves through one solver-neutral
+  `Model` (design/pg_ortools/model.md), with HiGHS as its first solver.
+- **pg_ortools 0.4.0: the `local_search` strategy works in the worker.** It was
+  documented but failed as unknown.
 
 ## v0.8.1 — 2026-12-15
 

@@ -158,7 +158,7 @@ impl ExportStream {
 
         // Try to open existing table or create new one
         let table = match deltalake::open_table_with_storage_options(
-            &self.config.uri,
+            crate::storage::table_url(&self.config.uri)?,
             storage_options.clone(),
         )
         .await
@@ -166,8 +166,8 @@ impl ExportStream {
             Ok(t) => t,
             Err(_) => {
                 // Create new table
-                let ops = deltalake::DeltaOps::try_from_uri_with_storage_options(
-                    &self.config.uri,
+                let ops = deltalake::DeltaTable::try_from_url_with_storage_options(
+                    crate::storage::new_table_url(&self.config.uri)?,
                     storage_options,
                 )
                 .await?;
@@ -179,7 +179,7 @@ impl ExportStream {
         };
 
         // Write with append mode
-        deltalake::DeltaOps(table)
+        table
             .write(batches)
             .with_save_mode(deltalake::protocol::SaveMode::Append)
             .await?;
@@ -199,7 +199,7 @@ impl ExportStream {
 
         // Try to open existing table or create new one
         let table = match deltalake::open_table_with_storage_options(
-            &self.config.uri,
+            crate::storage::table_url(&self.config.uri)?,
             storage_options.clone(),
         )
         .await
@@ -207,8 +207,8 @@ impl ExportStream {
             Ok(t) => t,
             Err(_) => {
                 // Create new table
-                let ops = deltalake::DeltaOps::try_from_uri_with_storage_options(
-                    &self.config.uri,
+                let ops = deltalake::DeltaTable::try_from_url_with_storage_options(
+                    crate::storage::new_table_url(&self.config.uri)?,
                     storage_options,
                 )
                 .await?;
@@ -220,7 +220,7 @@ impl ExportStream {
         };
 
         // Write with overwrite mode
-        deltalake::DeltaOps(table)
+        table
             .write(batches)
             .with_save_mode(deltalake::protocol::SaveMode::Overwrite)
             .await?;

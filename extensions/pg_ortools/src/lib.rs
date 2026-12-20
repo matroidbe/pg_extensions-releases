@@ -11,11 +11,12 @@ mod cpsat;
 mod eidos_catalog;
 pub mod error;
 mod jobs;
-pub mod metaheuristic;
+mod models;
 mod solver;
 mod worker;
 
 pub use error::PgOrtoolsError;
+use std::time::Duration;
 
 pgrx::pg_module_magic!();
 
@@ -271,6 +272,7 @@ fn solve_with_strategy(
     let config = jobs::SolveJobConfig {
         time_limit_seconds: Some(time_limit_seconds),
         strategy: Some(strategy.to_string()),
+        ..Default::default()
     };
     match jobs::queue_solve_job(problem, &config) {
         Ok(job_id) => job_id,
@@ -278,24 +280,35 @@ fn solve_with_strategy(
     }
 }
 
+/// Solve in this session, or raise the reason it could not be.
+fn solve_here(problem: &str, solver: &str, time: Duration) -> pgrx::JsonB {
+    // MIP can stop at the first plan; that is what "greedy" means here.
+    let (solver, first) = match solver {
+        "greedy" => ("mip", true),
+        other => (other, false),
+    };
+    match solver::solve_and_store(problem, solver, first, time) {
+        Ok(solution) => pgrx::JsonB(solution),
+        Err(e) => pgrx::error!("{}", e),
+    }
+}
+
+fn seconds(n: i32) -> Duration {
+    Duration::from_secs(n.max(1) as u64)
+}
+
 /// Solve a problem synchronously (blocks until complete).
 /// Use this for quick problems or testing. For larger problems, use solve().
 #[pg_extern]
 fn solve_sync(problem: &str) -> pgrx::JsonB {
-    match solver::solve_problem(problem, false) {
-        Ok(solution) => pgrx::JsonB(solution),
-        Err(e) => pgrx::error!("{}", e),
-    }
+    solve_here(problem, "mip", worker::solver_time_limit())
 }
 
 /// Solve a problem using greedy mode (returns first feasible solution, no optimization).
 /// Much faster than solve_sync — useful for simulation and quick feasibility checks.
 #[pg_extern]
 fn solve_greedy(problem: &str) -> pgrx::JsonB {
-    match solver::solve_problem(problem, true) {
-        Ok(solution) => pgrx::JsonB(solution),
-        Err(e) => pgrx::error!("{}", e),
-    }
+    solve_here(problem, "greedy", worker::solver_time_limit())
 }
 
 /// Solve a problem using metaheuristic local search.
@@ -306,68 +319,29 @@ fn solve_local(
     algorithm: default!(&str, "'late_acceptance'"),
     time_limit_seconds: default!(i32, 30),
 ) -> pgrx::JsonB {
-    let algo = match metaheuristic::parse_algorithm(algorithm) {
-        Ok(a) => a,
-        Err(e) => pgrx::error!("{}", e),
-    };
-    let time_limit = std::time::Duration::from_secs(time_limit_seconds.max(1) as u64);
-    match metaheuristic::solve_from_db(problem, &algo, time_limit) {
-        Ok(solution) => pgrx::JsonB(solution),
-        Err(e) => pgrx::error!("{}", e),
+    if let Err(e) = ortools_core::Algorithm::parse(algorithm) {
+        pgrx::error!("{}", e);
     }
+    solve_here(problem, algorithm, seconds(time_limit_seconds))
 }
 
-/// Automatically choose between MIP and local search based on problem size.
-/// Small problems (< auto_threshold variables) use MIP, larger use local search.
+/// Automatically choose between MIP and local search: MIP, except for a problem
+/// of at least auto_threshold variables that local search can read.
 #[pg_extern]
 fn solve_auto(problem: &str, time_limit_seconds: default!(i32, 60)) -> pgrx::JsonB {
-    // Count variables for this problem
-    let var_count = Spi::get_one_with_args::<i64>(
-        "SELECT COUNT(*)::bigint FROM pgortools.variables v \
-         JOIN pgortools.problems p ON v.problem_id = p.id \
-         WHERE p.name = $1",
-        &[problem.into()],
-    );
-
-    let count = match var_count {
-        Ok(Some(c)) => c,
-        Ok(None) => 0,
-        Err(e) => pgrx::error!("Failed to count variables: {}", e),
-    };
-
-    let threshold = worker::get_auto_threshold() as i64;
-
-    if count < threshold {
-        // Small problem: use MIP
-        match solver::solve_problem(problem, false) {
-            Ok(solution) => pgrx::JsonB(solution),
-            Err(e) => pgrx::error!("{}", e),
-        }
-    } else {
-        // Large problem: use local search
-        let algo_name = worker::get_default_algorithm();
-        let algo = match metaheuristic::parse_algorithm(&algo_name) {
-            Ok(a) => a,
-            Err(e) => pgrx::error!("{}", e),
-        };
-        let time_limit = std::time::Duration::from_secs(time_limit_seconds.max(1) as u64);
-        match metaheuristic::solve_from_db(problem, &algo, time_limit) {
-            Ok(solution) => pgrx::JsonB(solution),
-            Err(e) => pgrx::error!("{}", e),
-        }
-    }
+    solve_here(problem, "auto", seconds(time_limit_seconds))
 }
 
-/// Add a typed constraint to a problem (for metaheuristic solving).
+/// Add a typed constraint to a problem: a rule over the variables x_<item>_<slot>.
 /// constraint_type: capacity, group_balance, no_overlap, skill_match,
-///                  minimize_field, minimize_cost, pin_current
+///                  minimize_field, minimize_cost, pin_current, assignment
 /// config: JSONB with constraint parameters
 #[pg_extern]
 fn add_typed_constraint(problem: &str, constraint_type: &str, config: pgrx::JsonB) -> bool {
-    if !metaheuristic::is_valid_constraint_type(constraint_type) {
+    if !ortools_core::typed::is_valid_constraint_type(constraint_type) {
         pgrx::error!(
             "Invalid constraint type: '{}'. Valid types: capacity, group_balance, \
-             no_overlap, skill_match, minimize_field, minimize_cost, pin_current",
+             no_overlap, skill_match, minimize_field, minimize_cost, pin_current, assignment",
             constraint_type
         );
     }
@@ -387,7 +361,7 @@ fn add_typed_constraint(problem: &str, constraint_type: &str, config: pgrx::Json
     }
 }
 
-/// Pin a variable so the solver doesn't move it.
+/// Pin a variable: every plan has it at 1.
 #[pg_extern]
 fn pin_variable(problem: &str, var_name: &str) -> bool {
     let updated = Spi::get_one_with_args::<i64>(
@@ -772,7 +746,7 @@ mod tests {
 
         let solution = result.unwrap().unwrap();
         let status = solution.0.get("status").and_then(|s| s.as_str());
-        assert_eq!(status, Some("OPTIMAL"));
+        assert!(matches!(status, Some("OPTIMAL" | "FEASIBLE")), "{status:?}");
 
         let method = solution.0.get("method").and_then(|m| m.as_str());
         assert_eq!(method, Some("greedy"));
@@ -1070,6 +1044,80 @@ mod tests {
         let _ = Spi::get_one::<pgrx::JsonB>(
             "SELECT pgortools.solve_local('sl_bad', 'hill_climbing', 1)",
         );
+    }
+
+    /// Every solver reads both forms of rule, so `auto` goes by size alone.
+    #[pg_test]
+    fn test_every_solver_reads_typed_and_linear_rules() {
+        setup_local_problem("both");
+        Spi::run(
+            "SELECT pgortools.add_typed_constraint('both', 'capacity', '{\"limit\": 1}'::jsonb)",
+        )
+        .unwrap();
+        Spi::run("SELECT pgortools.add_constraint('both', 'x_0_0 + x_1_1 == 0')").unwrap();
+        Spi::run("SELECT pgortools.minimize('both', '5*x_0_1 + 9*x_1_0 + x_2_1')").unwrap();
+        // Nobody may take their own slot but item 2: two rotations are left.
+        for (call, method) in [
+            ("solve_sync('both')", "optimal"),
+            ("solve_auto('both', 1)", "optimal"),
+            ("solve_local('both', 'tabu_search', 1)", "tabu_search"),
+        ] {
+            let solution = Spi::get_one::<pgrx::JsonB>(&format!("SELECT pgortools.{call}"))
+                .unwrap()
+                .unwrap()
+                .0;
+            assert_eq!(solution["method"], method, "{solution}");
+            assert_eq!(solution["objective"], 5.0, "{solution}");
+            assert_eq!(solution["values"]["x_0_1"], 1, "{solution}");
+        }
+        Spi::run("SET pg_ortools.auto_threshold = 1").unwrap();
+        let large = Spi::get_one::<pgrx::JsonB>("SELECT pgortools.solve_auto('both', 1)");
+        assert_eq!(large.unwrap().unwrap().0["method"], "late_acceptance");
+        cleanup_problem("both");
+    }
+
+    /// Local search froze a pinned item wherever it had first put it, and MIP
+    /// ignored the pin.
+    #[pg_test]
+    fn test_a_pin_holds_for_every_solver() {
+        setup_local_problem("pinned");
+        Spi::run(
+            "SELECT pgortools.add_typed_constraint('pinned', 'capacity', '{\"limit\": 1}'::jsonb)",
+        )
+        .unwrap();
+        Spi::run("SELECT pgortools.pin_variable('pinned', 'x_0_2')").unwrap();
+        for call in ["solve_sync('pinned')", "solve_local('pinned')"] {
+            let solution = Spi::get_one::<pgrx::JsonB>(&format!("SELECT pgortools.{call}"))
+                .unwrap()
+                .unwrap()
+                .0;
+            assert_eq!(solution["values"]["x_0_2"], 1, "{solution}");
+        }
+        cleanup_problem("pinned");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "no solution exists: \"x_0_0 == 0\" can never hold")]
+    fn test_an_impossible_rule_is_named() {
+        setup_local_problem("named");
+        Spi::run("SELECT pgortools.add_constraint('named', 'x_0_0 == 0')").unwrap();
+        Spi::run("SELECT pgortools.pin_variable('named', 'x_0_0')").unwrap();
+        let _ = Spi::get_one::<pgrx::JsonB>("SELECT pgortools.solve_sync('named')");
+    }
+
+    /// A large problem with a number in it stays on MIP: local search would
+    /// refuse it.
+    #[pg_test]
+    fn test_solve_auto_only_picks_a_solver_that_can() {
+        Spi::run("SELECT pgortools.create_problem('auto_int')").unwrap();
+        Spi::run("SET pg_ortools.auto_threshold = 1").unwrap();
+        Spi::run("SELECT pgortools.add_int_var('auto_int', 'n', 0, 10)").unwrap();
+        Spi::run("SELECT pgortools.maximize('auto_int', 'n')").unwrap();
+        let solution = Spi::get_one::<pgrx::JsonB>("SELECT pgortools.solve_auto('auto_int', 1)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(solution.0["status"], "OPTIMAL", "{}", solution.0);
+        cleanup_problem("auto_int");
     }
 
     #[pg_test]
