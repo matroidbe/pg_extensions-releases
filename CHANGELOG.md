@@ -4,6 +4,17 @@ All notable changes to this repository. A release tag (`vX.Y.Z`) names a
 snapshot of the whole repo; each extension also carries its own version in its
 `Cargo.toml` (`default_version` in the control file).
 
+## v0.9.1 — 2026-12-21
+
+Extension versions: pg_ml 0.3.6.
+
+### Fixed
+- **pg_ml 0.3.6: MLflow runs can live on the data volume.** `pg_ml.mlruns_path`
+  sets where training writes MLflow runs and the MLflow UI reads them (unset:
+  `mlruns/` in the venv, as before). In a read-only or sandboxed install the venv
+  cannot be written, so `pgml.setup()` failed with tracking on, and in a
+  container the runs were lost with the container.
+
 ## v0.9.0 — 2026-12-19
 
 Extension versions: pg_ortools 0.4.0, pg_feature 0.6.0, pg_delta 0.3.5, pg_streaming 0.3.7.

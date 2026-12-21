@@ -36,6 +36,12 @@ static MLFLOW_PORT: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(5000);
 static MLFLOW_HOST: pgrx::GucSetting<Option<CString>> =
     pgrx::GucSetting::<Option<CString>>::new(None);
 
+/// Where experiment runs are written (unset: `mlruns/` in the venv). The venv is
+/// often in a read-only or shielded install directory; this puts the runs on the
+/// data volume, where they also survive a new container.
+static MLRUNS_PATH: pgrx::GucSetting<Option<CString>> =
+    pgrx::GucSetting::<Option<CString>>::new(None);
+
 /// Enable MLflow tracking for training (session-level)
 static MLFLOW_TRACKING: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(false);
 
@@ -85,6 +91,17 @@ pub fn register_gucs() {
         );
     }
 
+    // Read by the MLflow UI worker and by every training backend, so one value
+    // for the whole server: set in postgresql.conf, picked up on reload.
+    pgrx::GucRegistry::define_string_guc(
+        c"pg_ml.mlruns_path",
+        c"Directory for MLflow experiment runs",
+        c"Where training writes MLflow runs and the MLflow UI reads them; empty means mlruns/ in pg_ml.venv_path",
+        &MLRUNS_PATH,
+        pgrx::GucContext::Sighup,
+        pgrx::GucFlags::default(),
+    );
+
     // Session-level GUC can always be registered
     pgrx::GucRegistry::define_bool_guc(
         c"pg_ml.mlflow_tracking",
@@ -121,7 +138,17 @@ pub fn get_port() -> i32 {
 
 /// Get the mlruns directory path
 pub fn get_mlruns_path() -> PathBuf {
-    crate::get_venv_path().join("mlruns")
+    let setting = MLRUNS_PATH.get().and_then(|s| s.into_string().ok());
+    resolve_mlruns_path(setting.as_deref(), &crate::get_venv_path())
+}
+
+/// Where experiments are written: `pg_ml.mlruns_path` when set, else `mlruns/`
+/// in the venv. An empty setting counts as unset.
+fn resolve_mlruns_path(setting: Option<&str>, venv: &std::path::Path) -> PathBuf {
+    match setting {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => venv.join("mlruns"),
+    }
 }
 
 /// Get MLflow tracking URI for PyCaret
@@ -345,10 +372,22 @@ mod tests {
     }
 
     #[test]
-    fn test_mlruns_path_construction() {
-        // Just verify the path ends with mlruns
-        let path = PathBuf::from("/var/lib/postgresql/pg_ml").join("mlruns");
-        assert!(path.ends_with("mlruns"));
+    fn mlruns_defaults_to_the_venv() {
+        let venv = PathBuf::from("/usr/share/postgresql/18/pg_ml");
+        assert_eq!(resolve_mlruns_path(None, &venv), venv.join("mlruns"));
+        // An empty setting is unset, as in postgresql.conf `pg_ml.mlruns_path = ''`.
+        assert_eq!(resolve_mlruns_path(Some(""), &venv), venv.join("mlruns"));
+    }
+
+    #[test]
+    fn mlruns_path_setting_moves_experiments_off_the_venv() {
+        // A read-only or shielded image cannot write the venv; the setting puts the
+        // experiments on the data volume instead.
+        let venv = PathBuf::from("/usr/share/postgresql/18/pg_ml");
+        assert_eq!(
+            resolve_mlruns_path(Some("/var/lib/postgresql/18/main/pg_ml/mlruns"), &venv),
+            PathBuf::from("/var/lib/postgresql/18/main/pg_ml/mlruns")
+        );
     }
 
     #[test]

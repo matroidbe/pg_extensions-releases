@@ -1,0 +1,3 @@
+-- pg_ml 0.3.5 -> 0.3.6
+-- No SQL changes: pg_ml.mlruns_path sets where MLflow experiment runs are written
+-- (unset: mlruns/ in the venv, as before).
