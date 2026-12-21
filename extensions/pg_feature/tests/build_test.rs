@@ -262,7 +262,9 @@ async fn start_build_runs_in_the_background() {
 /// same values; keep_features waits for a running build to be stopped
 #[tokio::test(flavor = "multi_thread")]
 async fn build_after_keep_features_computes_only_those() {
-    let Some(c) = connect().await else { return };
+    let (Some(c), Some(locker)) = (connect().await, connect().await) else {
+        return;
+    };
     setup(&c, "bk").await;
     let kept: i32 = c
         .query_one(
@@ -276,10 +278,32 @@ async fn build_after_keep_features_computes_only_those() {
     c.batch_execute("SELECT pgft.start_build('bk_par', workers => 2, batch_size => 100)")
         .await
         .unwrap();
+    // Hold the build running: once a batch is in, block every insert into the
+    // matrix. Without this a fast runner finished all 165 batches before
+    // keep_features was called, and the call was (rightly) accepted.
+    let start = Instant::now();
+    while count(
+        &c,
+        "SELECT COUNT(*) FROM pgft.build_batches WHERE project_name = 'bk_par' AND status = 'done'",
+    )
+    .await
+        == 0
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the build never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    locker
+        .batch_execute("BEGIN; LOCK TABLE bk_par_matrix IN SHARE MODE;")
+        .await
+        .unwrap();
     let refused = c
         .batch_execute("SELECT pgft.keep_features('bk_par', ARRAY['bk_events_MAX_amount'])")
         .await
         .unwrap_err();
+    locker.batch_execute("ROLLBACK").await.unwrap();
     assert!(
         format!("{refused:?}").contains("is being built"),
         "{refused:?}"

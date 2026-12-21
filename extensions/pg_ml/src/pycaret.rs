@@ -2279,12 +2279,12 @@ pub fn run_setup(
                 .map_err(PgMlError::from)?;
         }
 
-        if let Some(opts) = options {
-            let opts_dict = json_to_python_dict(py, opts)?;
-            kwargs
-                .set_item("options", opts_dict)
-                .map_err(PgMlError::from)?;
-        }
+        // No n_jobs from the call: pg_ml.n_jobs (1), never PyCaret's own -1.
+        let opts = crate::config::with_n_jobs(options, crate::config::N_JOBS.get());
+        let opts_dict = json_to_python_dict(py, &opts)?;
+        kwargs
+            .set_item("options", opts_dict)
+            .map_err(PgMlError::from)?;
 
         if let Some(id_col) = id_column {
             kwargs
@@ -2979,12 +2979,12 @@ pub fn run_setup_timeseries(
                 .set_item("fold_strategy", fs)
                 .map_err(PgMlError::from)?;
         }
-        if let Some(opts) = options {
-            let opts_dict = json_to_python_dict(py, opts)?;
-            kwargs
-                .set_item("options", opts_dict)
-                .map_err(PgMlError::from)?;
-        }
+        // No n_jobs from the call: pg_ml.n_jobs (1), never PyCaret's own -1.
+        let opts = crate::config::with_n_jobs(options, crate::config::N_JOBS.get());
+        let opts_dict = json_to_python_dict(py, &opts)?;
+        kwargs
+            .set_item("options", opts_dict)
+            .map_err(PgMlError::from)?;
 
         let result = setup_fn.call((), Some(&kwargs)).map_err(PgMlError::from)?;
 

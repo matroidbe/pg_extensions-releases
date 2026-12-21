@@ -157,6 +157,101 @@ SELECT * FROM pgft.list_spatial_relationships();
 SELECT pgft.remove_spatial_relationship(1);
 ```
 
+### add_derived_column
+
+Add a computed column to a table: a PostgreSQL 18 virtual generated column.
+It takes no storage and causes no table rewrite, and new rows get it too, so
+training and live scoring see the same value. Useful for a part of a
+structured string, or a "days since" anchor that becomes a key part (see
+[suggest](#suggest)).
+
+```sql
+SELECT pgft.add_derived_column('tx', 'browser_name',
+    $$NULLIF(btrim(regexp_replace(browser, '[0-9]+(\.[0-9]+)+.*$', '')), '')$$);
+SELECT pgft.add_derived_column('tx', 'd1_anchor',
+    $$floor(extract(epoch from (ts - timestamptz '1970-01-01 00:00:00+00')) / 86400) - d1$$);
+```
+
+**Parameters:**
+- `table_name TEXT` - The table (not a view)
+- `column_name TEXT` - The new column
+- `expression TEXT` - An **immutable** expression over the table's columns
+  (PostgreSQL's rule for generated columns: `concat_ws`, `to_char` and
+  `extract(... from timestamptz)` are not immutable; `||`, `split_part`,
+  `substring` and `regexp_replace` are). It can't reference another
+  generated column.
+
+**Returns:** `BIGINT` - Derived column ID
+
+`list_derived_columns()` lists them. `remove_derived_column(table, column)`
+drops one, and refuses while a derived entity uses it as its key.
+
+### add_derived_entity
+
+Make an entity that no table declares out of a key computed from a table's
+columns. It creates a view with one row per key value and a relationship
+from that view to the table, so `synthesize_features` aggregates per entity
+like it does for any parent table: windows, deviations, novelty and parent
+features. On IEEE-CIS, for example, the client is card1 + addr1 + the day
+the account opened.
+
+```sql
+SELECT pgft.add_derived_entity('client', 'tx',
+    key_columns := ARRAY['card1', 'addr1', 'd1_anchor'], index := true);
+-- tx.client_key = card1 || '|' || addr1 || '|' || <d1_anchor's expression>; view client
+```
+
+**Parameters:**
+- `entity TEXT` - Name of the entity view (created in the source's schema unless qualified)
+- `source_table TEXT` - The table whose rows belong to the entities
+- `key_columns TEXT[] DEFAULT NULL` - A composite key: parts joined by `|`, a NULL part as an
+  empty string, NULL when every part is NULL. Derived columns are inlined.
+- `key_expression TEXT DEFAULT NULL` - Or any immutable expression over the source's columns
+- `key_column TEXT DEFAULT NULL` - Name of the key column to create (default `<entity>_key`);
+  given alone, an existing column to use as the key
+- `index BOOLEAN DEFAULT false` - Create an index on (key expression, time index column). The
+  Postgres engine reads it for per-entity aggregation. Without it, a NOTICE gives the
+  `CREATE INDEX` statement
+- `relationship_name TEXT DEFAULT NULL` - Default `<entity>_<source>`
+
+**Returns:** `BIGINT` - The relationship ID
+
+`list_derived_entities()` lists them. `remove_derived_entity(entity)` drops
+the view, the relationship and the index, plus the key column if the entity
+created it.
+
+### suggest
+
+Propose derived columns and derived entities for a table, from a sample,
+each with the evidence behind it. Nothing is applied: `definition` is SQL to
+review and run.
+
+```sql
+SELECT kind, column_name, definition, evidence FROM pgft.suggest('tx');
+```
+
+| kind | What it found | definition |
+|------|---------------|------------|
+| `composite_key` | A set of columns that groups rows into entities: the other columns are consistent within groups, beyond what splitting groups gives by chance | `add_derived_entity(... key_columns := ...)`, after any anchor columns |
+| `time_anchor` | A number counting days since a per-entity event (`day(time) - value` stays constant within an entity). Needs a time index | `add_derived_column(... '<col>_anchor' ...)` |
+| `composite_string` | A string column whose parts are other columns' values (a key built by concatenation) | `add_derived_entity(... key_column := ...)` |
+| `split` | A separator in most values, with a consistent number of parts | one column per useful part |
+| `version` | Values with a version number (`chrome 63.0`) | name and version columns |
+| `prefix` | A leading word with few distinct values (`SM-G9650 Build/...` → `SM`) | the prefix column |
+| `email`, `url` | Email addresses, URLs | the domain, the host |
+
+**Parameters:**
+- `table_name TEXT` - The table
+- `sample_rows INT DEFAULT 200000` - Rows read for the key search (sampled by the hash of the
+  best key column, so its groups stay whole); string profiling reads 20,000 random rows
+
+**Returns:** `TABLE(kind TEXT, column_name TEXT, definition TEXT, score DOUBLE PRECISION, evidence JSONB)`
+
+On IEEE-CIS (590k rows, 432 columns) it takes about 35 s. It proposes card1 +
+two D-column anchors as the client key, finds the D columns that count days
+since an event, recognizes a hand-built concatenated key, and proposes
+browser/OS name and version, device brand and email provider columns.
+
 ### synthesize_features
 
 Main entry point for automated feature engineering using Deep Feature Synthesis.

@@ -1,0 +1,3 @@
+-- pg_ml 0.3.6 -> 0.3.7
+-- No SQL changes: pg_ml.n_jobs (default 1) sets the worker processes PyCaret may
+-- use when a call's options name no n_jobs (was PyCaret's own -1, all CPUs).

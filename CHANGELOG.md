@@ -4,6 +4,35 @@ All notable changes to this repository. A release tag (`vX.Y.Z`) names a
 snapshot of the whole repo; each extension also carries its own version in its
 `Cargo.toml` (`default_version` in the control file).
 
+## v0.10.0 — 2026-12-21
+
+Extension versions: pg_feature 0.7.0, pg_ml 0.3.7.
+
+### Added
+- **pg_feature 0.7.0: derived entities and `suggest`.** A key computed from a
+  table's columns becomes a parent table, so DFS aggregates per entity that no
+  table declares (IEEE-CIS: the client is card1 + addr1 + the account's opening
+  day). `add_derived_column(table, column, expression)` adds a PostgreSQL 18
+  virtual generated column (no storage, no rewrite; the expression must be
+  immutable). `add_derived_entity(entity, source, key_columns | key_expression |
+  key_column, index, relationship_name)` adds a key column, a view of its
+  distinct values and a relationship; DFS, SQL generation and the DuckDB engine
+  are unchanged. `list_*` / `remove_*` for both; a key column in use is refused,
+  never dropped with CASCADE. `suggest(table, sample_rows)` proposes composite
+  keys, "days since" time anchors, concatenated string keys and string-column
+  parts, with evidence, and never applies them. Design:
+  `design/pg_feature/derived-entities.md`.
+
+### Fixed
+- **pg_ml 0.3.7: training runs in the backend, not in forked workers.** With no
+  `n_jobs` in a call's options, PyCaret used all CPUs: joblib forked the backend
+  and started worker programs from it. A sandboxed server (eidos's host shield)
+  refuses those, and the refused start left the backend with broken file
+  descriptors: `create_model` failed and the backend PANICked, restarting every
+  connection. The new setting `pg_ml.n_jobs` (default 1) is used when the
+  options name none; set it to `-1` (or pass `n_jobs`) for parallel training on
+  an unsandboxed server.
+
 ## v0.9.1 — 2026-12-21
 
 Extension versions: pg_ml 0.3.6.

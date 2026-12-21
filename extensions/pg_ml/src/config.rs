@@ -11,6 +11,12 @@ pub static VENV_PATH: pgrx::GucSetting<Option<CString>> =
 pub static UV_PATH: pgrx::GucSetting<Option<CString>> =
     pgrx::GucSetting::<Option<CString>>::new(None);
 
+/// GUC setting for the worker processes PyCaret may start (`n_jobs`) when a
+/// call's options name none. 1 by default: more means joblib forks the backend
+/// it runs in and starts worker programs from it, which a sandboxed server
+/// refuses (and a refused start took the whole server down with a PANIC).
+pub static N_JOBS: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(1);
+
 /// GUC setting for auto-setup on first use
 pub static AUTO_SETUP: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 
@@ -62,6 +68,17 @@ fn data_directory() -> Option<PathBuf> {
     }
 }
 
+/// `options` with `n_jobs` set to `default` unless the call chose one.
+pub fn with_n_jobs(options: Option<&serde_json::Value>, default: i32) -> serde_json::Value {
+    let mut options = options
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(map) = &mut options {
+        map.entry("n_jobs").or_insert(default.into());
+    }
+    options
+}
+
 /// Get the Python binary path within the venv
 pub fn get_python_path() -> PathBuf {
     get_venv_path().join("bin/python")
@@ -95,4 +112,41 @@ pub fn register_gucs() {
         pgrx::GucContext::Suset,
         pgrx::GucFlags::default(),
     );
+
+    pgrx::GucRegistry::define_int_guc(
+        c"pg_ml.n_jobs",
+        c"Worker processes PyCaret may use when a call's options set no n_jobs",
+        c"1 trains in the backend itself. -1 (all CPUs) or more makes joblib fork the backend and start worker programs, which a sandboxed server (eidos's host shield) refuses. 0 is not valid.",
+        &N_JOBS,
+        -1,
+        1024,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_n_jobs;
+    use serde_json::json;
+
+    #[test]
+    fn no_options_train_with_the_default_jobs() {
+        assert_eq!(with_n_jobs(None, 1), json!({"n_jobs": 1}));
+    }
+
+    #[test]
+    fn options_without_n_jobs_get_the_default_and_keep_the_rest() {
+        let opts = json!({"fold": 3, "train_size": 0.8});
+        assert_eq!(
+            with_n_jobs(Some(&opts), 1),
+            json!({"fold": 3, "train_size": 0.8, "n_jobs": 1})
+        );
+    }
+
+    #[test]
+    fn a_call_that_names_n_jobs_keeps_its_own() {
+        let opts = json!({"n_jobs": -1});
+        assert_eq!(with_n_jobs(Some(&opts), 1), json!({"n_jobs": -1}));
+    }
 }

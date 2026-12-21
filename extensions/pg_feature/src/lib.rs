@@ -9,6 +9,7 @@ use pgrx::prelude::*;
 use std::ffi::CString;
 
 mod build;
+mod derived;
 mod dfs;
 mod engine;
 mod interesting_values;
@@ -17,6 +18,7 @@ mod relationships;
 mod schema;
 mod spatial;
 mod sql_gen;
+mod suggest;
 mod time_indexes;
 
 pgrx::pg_module_magic!();
@@ -327,6 +329,36 @@ CREATE INDEX IF NOT EXISTS idx_relationships_parent ON pgft.relationships(parent
 CREATE INDEX IF NOT EXISTS idx_relationships_child ON pgft.relationships(child_schema, child_table);
 CREATE INDEX IF NOT EXISTS idx_feature_definitions_project ON pgft.feature_definitions(project_name);
 CREATE INDEX IF NOT EXISTS idx_feature_matrices_project ON pgft.feature_matrices(project_name);
+
+-- Derived columns: virtual generated columns pg_feature added to a table
+CREATE TABLE IF NOT EXISTS pgft.derived_columns (
+    id SERIAL PRIMARY KEY,
+    schema_name TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    column_name TEXT NOT NULL,
+    expression TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(schema_name, table_name, column_name)
+);
+
+-- Derived entities: a key column, a view of its distinct values, and the
+-- relationship from that view to the source table
+CREATE TABLE IF NOT EXISTS pgft.derived_entities (
+    id SERIAL PRIMARY KEY,
+    entity_schema TEXT NOT NULL,
+    entity_name TEXT NOT NULL,
+    source_schema TEXT NOT NULL,
+    source_table TEXT NOT NULL,
+    key_column TEXT NOT NULL,
+    -- NULL: an existing column is the key
+    key_expression TEXT,
+    -- the key column was created for this entity (and goes with it)
+    owns_column BOOLEAN NOT NULL,
+    index_name TEXT,
+    relationship_id INT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(entity_schema, entity_name)
+);
 "#,
     name = "bootstrap_schema",
     bootstrap
@@ -581,6 +613,155 @@ fn discover_relationships(schema_name: default!(Option<&str>, "'public'")) -> i3
     match relationships::discover_relationships_impl(schema) {
         Ok(count) => count,
         Err(e) => pgrx::error!("Failed to discover relationships: {}", e),
+    }
+}
+
+// =============================================================================
+// Derived Columns and Entities SQL Functions
+// =============================================================================
+
+/// Add a virtual generated column `column_name` = `expression` to a table.
+/// The expression must be immutable (PostgreSQL's rule for generated
+/// columns); new rows get the column too.
+///
+/// # Returns
+/// The id of the derived column record
+#[pg_extern]
+fn add_derived_column(table_name: &str, column_name: &str, expression: &str) -> i64 {
+    match derived::add_derived_column_impl(table_name, column_name, expression) {
+        Ok(id) => id,
+        Err(e) => pgrx::error!("Failed to add derived column: {}", e),
+    }
+}
+
+/// List derived columns
+#[pg_extern]
+fn list_derived_columns() -> TableIterator<
+    'static,
+    (
+        name!(id, i64),
+        name!(schema_name, String),
+        name!(table_name, String),
+        name!(column_name, String),
+        name!(expression, String),
+    ),
+> {
+    match derived::list_derived_columns_impl() {
+        Ok(rows) => TableIterator::new(rows),
+        Err(e) => pgrx::error!("Failed to list derived columns: {}", e),
+    }
+}
+
+/// Drop a derived column; refused while a derived entity uses it as its key
+///
+/// # Returns
+/// true if the column was a derived column and is dropped
+#[pg_extern]
+fn remove_derived_column(table_name: &str, column_name: &str) -> bool {
+    match derived::remove_derived_column_impl(table_name, column_name) {
+        Ok(removed) => removed,
+        Err(e) => pgrx::error!("Failed to remove derived column: {}", e),
+    }
+}
+
+/// Create a derived entity: a key computed from `source_table`'s columns
+/// becomes a parent table (a view of its distinct values) related to the
+/// source, so DFS aggregates per entity.
+///
+/// # Arguments
+/// * `entity` - Name of the entity view (in the source's schema unless qualified)
+/// * `source_table` - The table whose rows belong to the entities
+/// * `key_columns` - A composite key from these columns (derived ones are inlined)
+/// * `key_expression` - Or: an immutable expression over the source's columns
+/// * `key_column` - Name of the key column to create (default `<entity>_key`),
+///   or alone: an existing column to use as the key
+/// * `index` - Create an index on (key, time index column)
+/// * `relationship_name` - Default `<entity>_<source>`
+///
+/// # Returns
+/// The id of the relationship from the entity to the source
+#[pg_extern]
+#[allow(clippy::too_many_arguments)]
+fn add_derived_entity(
+    entity: &str,
+    source_table: &str,
+    key_columns: default!(Option<Vec<String>>, "NULL"),
+    key_expression: default!(Option<&str>, "NULL"),
+    key_column: default!(Option<&str>, "NULL"),
+    index: default!(bool, false),
+    relationship_name: default!(Option<&str>, "NULL"),
+) -> i64 {
+    match derived::add_derived_entity_impl(derived::EntitySpec {
+        entity,
+        source_table,
+        key_columns,
+        key_expression,
+        key_column,
+        index,
+        relationship_name,
+    }) {
+        Ok(id) => id,
+        Err(e) => pgrx::error!("Failed to add derived entity: {}", e),
+    }
+}
+
+/// List derived entities
+#[pg_extern]
+#[allow(clippy::type_complexity)]
+fn list_derived_entities() -> TableIterator<
+    'static,
+    (
+        name!(id, i64),
+        name!(entity_schema, String),
+        name!(entity_name, String),
+        name!(source_schema, String),
+        name!(source_table, String),
+        name!(key_column, String),
+        name!(key_expression, Option<String>),
+        name!(owns_column, bool),
+        name!(index_name, Option<String>),
+    ),
+> {
+    match derived::list_derived_entities_impl() {
+        Ok(rows) => TableIterator::new(rows),
+        Err(e) => pgrx::error!("Failed to list derived entities: {}", e),
+    }
+}
+
+/// Drop a derived entity: its view, relationship, index, and its key column
+/// if the entity created it
+///
+/// # Returns
+/// true if the entity existed
+#[pg_extern]
+fn remove_derived_entity(entity: &str) -> bool {
+    match derived::remove_derived_entity_impl(entity) {
+        Ok(removed) => removed,
+        Err(e) => pgrx::error!("Failed to remove derived entity: {}", e),
+    }
+}
+
+/// Propose derived columns (parts of structured strings, "days since"
+/// anchors) and derived entities (composite keys) for a table, from a
+/// sample. Nothing is applied: each row's `definition` is SQL to review and
+/// run, with the evidence behind it.
+#[pg_extern]
+fn suggest(
+    table_name: &str,
+    sample_rows: default!(i32, 200000),
+) -> TableIterator<
+    'static,
+    (
+        name!(kind, String),
+        name!(column_name, String),
+        name!(definition, String),
+        name!(score, f64),
+        name!(evidence, pgrx::JsonB),
+    ),
+> {
+    match suggest::suggest_impl(table_name, sample_rows) {
+        Ok(rows) => TableIterator::new(rows),
+        Err(e) => pgrx::error!("Failed to suggest: {}", e),
     }
 }
 
@@ -3756,6 +3937,275 @@ mod tests {
             .as_deref(),
             Some("occurred_at")
         );
+    }
+
+    // ---- derived columns and entities (#257)
+
+    fn setup_cards(p: &str) {
+        // orders of clients identified by (card, addr); no client table exists
+        Spi::run(&format!(
+            "CREATE TABLE {p}_tx (id INT PRIMARY KEY, card INT, addr INT, amount NUMERIC,
+                                  days_open INT, at TIMESTAMPTZ);
+             INSERT INTO {p}_tx VALUES
+               (1, 7, 1, 100, 10, '2024-01-11'), (2, 7, 1, 50, 12, '2024-01-13'),
+               (3, 7, 2, 30, 0, '2024-01-14'), (4, 7, 1, 20, 20, '2024-01-21'),
+               (5, NULL, NULL, 5, 1, '2024-01-22'), (6, 8, NULL, 9, 3, '2024-01-23');
+             SELECT pgft.set_time_index('{p}_tx', 'at');"
+        ))
+        .unwrap();
+    }
+
+    #[pg_test]
+    fn test_derived_column_is_virtual_and_follows_new_rows() {
+        setup_cards("dc");
+        Spi::run("SELECT pgft.add_derived_column('dc_tx', 'twice', 'amount * 2')").unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT attgenerated::text FROM pg_attribute
+                 WHERE attrelid = 'dc_tx'::regclass AND attname = 'twice'"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("v")
+        );
+        Spi::run("INSERT INTO dc_tx (id, amount) VALUES (99, 21)").unwrap();
+        assert_eq!(count("SELECT twice::bigint FROM dc_tx WHERE id = 99"), 42);
+        assert_eq!(
+            count("SELECT count(*) FROM pgft.list_derived_columns() WHERE table_name = 'dc_tx'"),
+            1
+        );
+        assert!(
+            Spi::get_one::<bool>("SELECT pgft.remove_derived_column('dc_tx', 'twice')")
+                .unwrap()
+                .unwrap()
+        );
+        assert!(!exists_column("dc_tx", "twice"));
+        assert_eq!(count("SELECT count(*) FROM pgft.derived_columns"), 0);
+        // not a derived column: nothing to remove
+        assert!(
+            !Spi::get_one::<bool>("SELECT pgft.remove_derived_column('dc_tx', 'amount')")
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "generation expression is not immutable")]
+    fn test_derived_column_must_be_immutable() {
+        setup_cards("dm");
+        Spi::run("SELECT pgft.add_derived_column('dm_tx', 'k', $$concat_ws('|', card, addr)$$)")
+            .unwrap();
+    }
+
+    #[pg_test]
+    fn test_derived_entity_from_columns() {
+        setup_cards("de");
+        Spi::run(
+            "SELECT pgft.add_derived_entity('de_client', 'de_tx',
+                key_columns := ARRAY['card', 'addr'], index := true)",
+        )
+        .unwrap();
+        // (7,1), (7,2), (8,NULL): a NULL part is a value; all parts NULL is no key
+        assert_eq!(count("SELECT count(*) FROM de_client"), 3);
+        assert_eq!(
+            count("SELECT count(*) FROM de_tx WHERE de_client_key = '8|'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM de_tx WHERE de_client_key IS NULL"),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM pgft.relationships WHERE parent_table = 'de_client'
+                   AND parent_column = 'de_client_key' AND child_table = 'de_tx'
+                   AND child_column = 'de_client_key' AND relationship_name = 'de_client_de_tx'"
+            ),
+            1
+        );
+        assert!(exists("de_tx_de_client_key_pgft_idx"));
+        // the index is on the key expression and the time column
+        let def = Spi::get_one::<String>(
+            "SELECT pg_get_indexdef('de_tx_de_client_key_pgft_idx'::regclass)",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(def.contains("card") && def.ends_with("at)"), "{def}");
+
+        assert!(
+            Spi::get_one::<bool>("SELECT pgft.remove_derived_entity('de_client')")
+                .unwrap()
+                .unwrap()
+        );
+        assert!(!exists("de_client"));
+        assert!(!exists("de_tx_de_client_key_pgft_idx"));
+        assert!(!exists_column("de_tx", "de_client_key"));
+        assert_eq!(
+            count("SELECT count(*) FROM pgft.relationships WHERE parent_table = 'de_client'"),
+            0
+        );
+        assert_eq!(count("SELECT count(*) FROM pgft.derived_entities"), 0);
+        assert_eq!(count("SELECT count(*) FROM pgft.derived_columns"), 0);
+    }
+
+    /// A generated column can't reference another: a derived key part is inlined
+    #[pg_test]
+    fn test_derived_entity_inlines_derived_columns() {
+        setup_cards("di");
+        Spi::run(
+            "SELECT pgft.add_derived_column('di_tx', 'opened',
+                $$floor(extract(epoch from (at - timestamptz '1970-01-01 00:00:00+00')) / 86400) - days_open$$);
+             SELECT pgft.add_derived_entity('di_client', 'di_tx', key_columns := ARRAY['card', 'opened']);",
+        )
+        .unwrap();
+        // rows 1, 2 and 4 opened on 2024-01-01: one client
+        assert_eq!(
+            count("SELECT count(DISTINCT di_client_key) FROM di_tx WHERE id IN (1, 2, 4)"),
+            1
+        );
+        // the anchor is still needed by the entity's key expression only
+        // through its expression, so it can be removed after the entity
+        Spi::run("SELECT pgft.remove_derived_entity('di_client')").unwrap();
+        assert!(
+            Spi::get_one::<bool>("SELECT pgft.remove_derived_column('di_tx', 'opened')")
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[pg_test]
+    fn test_derived_entity_from_existing_column_keeps_it() {
+        setup_cards("dx");
+        Spi::run("SELECT pgft.add_derived_entity('dx_card', 'dx_tx', key_column := 'card')")
+            .unwrap();
+        assert_eq!(count("SELECT count(*) FROM dx_card"), 2);
+        Spi::run("SELECT pgft.remove_derived_entity('dx_card')").unwrap();
+        assert!(exists_column("dx_tx", "card"));
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "remove_derived_entity")]
+    fn test_remove_derived_column_refused_while_an_entity_uses_it() {
+        setup_cards("dr");
+        Spi::run(
+            "SELECT pgft.add_derived_entity('dr_client', 'dr_tx', key_expression := 'card * 10 + addr');
+             SELECT pgft.remove_derived_column('dr_tx', 'dr_client_key');",
+        )
+        .unwrap();
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "not both")]
+    fn test_derived_entity_takes_one_key() {
+        setup_cards("d2");
+        Spi::run(
+            "SELECT pgft.add_derived_entity('d2_client', 'd2_tx',
+                key_columns := ARRAY['card'], key_expression := 'card')",
+        )
+        .unwrap();
+    }
+
+    /// DFS aggregates per derived entity, with the usual cutoff semantics
+    #[pg_test]
+    fn test_features_per_derived_entity() {
+        setup_cards("df");
+        Spi::run(
+            "SELECT pgft.add_derived_entity('df_client', 'df_tx', key_columns := ARRAY['card', 'addr']);
+             CREATE TABLE df_cutoffs AS SELECT id, at AS cutoff_time FROM df_tx;
+             SELECT * FROM pgft.synthesize_features(
+                project_name := 'df_proj', target_table := 'df_tx', target_id := 'id',
+                cutoff_times_table := 'df_cutoffs', agg_primitives := ARRAY['count', 'sum'],
+                trans_primitives := ARRAY[]::text[], max_depth := 2,
+                output_name := 'df_features', parents := true,
+                ignore_columns := ARRAY['df_tx.card', 'df_tx.addr', 'df_tx.days_open'])",
+        )
+        .unwrap();
+        let v = |col: &str, id: i32| {
+            Spi::get_one::<i64>(&format!(
+                r#"SELECT "{col}"::bigint FROM df_features_train WHERE id = {id}"#
+            ))
+            .unwrap()
+        };
+        // client (7,1): tx 1, 2, 4. At tx 4 two earlier ones, worth 150;
+        // tx 3 is client (7,2) and does not count
+        assert_eq!(v("df_client_df_tx_COUNT", 4), Some(2));
+        assert_eq!(v("df_client_df_tx_SUM_amount", 4), Some(150));
+        assert_eq!(v("df_client_df_tx_COUNT", 3), Some(0));
+    }
+
+    #[pg_test]
+    fn test_suggest_finds_planted_key_anchor_and_string_parts() {
+        // 400 clients = (card, addr): cards shared by several clients; each
+        // client has a constant email, brand and opening day; days_open
+        // counts days since that day. browser holds a name and a version.
+        Spi::run(
+            "CREATE TABLE sg_tx AS
+             SELECT g AS id, c % 60 AS card, (c / 60) % 8 AS addr,
+                    'mail' || (hashint4(c) & 7) || '.com' AS email,
+                    'brand' || (hashint4(c + 1) & 3) AS brand,
+                    (hashint4(c + 2) & 15) AS region,
+                    (array['chrome','firefox','safari','edge'])[1 + (g % 4)] || ' ' ||
+                        (50 + g % 20) || '.0' AS browser,
+                    d AS days_open,
+                    timestamptz '2024-01-01' + ((hashint4(c + 3) & 255) + d) * interval '1 day' AS at,
+                    (hashint4(g) & 1023) AS amount
+             FROM generate_series(1, 30000) g,
+                  LATERAL (SELECT abs(hashint4(g * 7)) % 400 AS c, abs(hashint4(g * 13)) % 90 AS d) x;
+             ALTER TABLE sg_tx ADD PRIMARY KEY (id);
+             ANALYZE sg_tx;
+             SELECT pgft.set_time_index('sg_tx', 'at');",
+        )
+        .unwrap();
+        let rows: Vec<(String, String, String)> = Spi::connect(|c| {
+            c.select(
+                "SELECT kind, column_name, definition FROM pgft.suggest('sg_tx', 20000)",
+                None,
+                &[],
+            )?
+            .map(|r| {
+                Ok((
+                    r.get::<String>(1)?.unwrap(),
+                    r.get::<String>(2)?.unwrap(),
+                    r.get::<String>(3)?.unwrap(),
+                ))
+            })
+            .collect::<Result<Vec<_>, pgrx::spi::Error>>()
+        })
+        .unwrap();
+        let has = |kind: &str, col: &str| rows.iter().any(|r| r.0 == kind && r.1 == col);
+        assert!(has("time_anchor", "days_open"), "{rows:?}");
+        assert!(has("version", "browser"), "{rows:?}");
+        let key = rows.iter().find(|r| r.0 == "composite_key").expect("a key");
+        let mut parts: Vec<&str> = key.1.split(", ").collect();
+        parts.sort();
+        // (card, addr) or (card, opening day): both identify the planted clients
+        assert!(
+            parts.contains(&"card")
+                && (parts.contains(&"addr") || parts.contains(&"days_open_anchor")),
+            "{rows:?}"
+        );
+        // the definitions run as they are
+        Spi::run(&key.2).unwrap();
+        assert!(exists("sg_tx_entity"));
+        for r in rows.iter().filter(|r| r.0 == "version") {
+            Spi::run(&r.2).unwrap();
+        }
+        assert_eq!(
+            Spi::get_one::<String>("SELECT browser_name FROM sg_tx WHERE id = 1")
+                .unwrap()
+                .as_deref(),
+            Some("firefox")
+        );
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "is not a table")]
+    fn test_suggest_needs_a_table() {
+        Spi::run(
+            "CREATE VIEW sv AS SELECT 1 AS x;
+             SELECT * FROM pgft.suggest('sv')",
+        )
+        .unwrap();
     }
 
     /// FKs into another schema were missed; composite FKs became a cross product
